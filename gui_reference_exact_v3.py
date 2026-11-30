@@ -552,6 +552,7 @@ class JarvisGUI(BaseJarvisGUI):
         self._chat_tts_enabled = bool(self._chat_tts_var.get())
         if not self._chat_tts_enabled:
             self._text_speech_token = self._speech_delivery = None
+            self._stop_secondary_speech()
             if self.voice_engine:
                 self.voice_engine.stop_speaking(clear_queue=True)
         self._save_visual_preferences()

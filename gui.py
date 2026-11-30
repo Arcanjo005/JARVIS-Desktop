@@ -6288,6 +6288,11 @@ class JarvisGUI:
         )
         self.add_message(PUBLIC_NAME, welcome_msg, is_jarvis=True)
 
+    def _stop_secondary_speech(self):
+        engine = getattr(self, "_antonio_tts", None)
+        if engine is not None:
+            engine.stop(clear_queue=True)
+
     def send_message(self, event=None):
         """Envia mensagem digitada.
 
@@ -6308,6 +6313,7 @@ class JarvisGUI:
 
         # Texto novo é um Priority Interrupt também para áudio já enfileirado.
         # Sem isso a resposta anterior podia continuar falando por cima do novo turno.
+        self._stop_secondary_speech()
         try:
             if self.voice_engine:
                 self.voice_engine.stop_speaking(clear_queue=True)
