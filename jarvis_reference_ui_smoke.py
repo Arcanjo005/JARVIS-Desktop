@@ -95,7 +95,14 @@ def main():
             app._composer_focus_in()
             app.text_input.delete("1.0", "end")
             app.text_input.insert("1.0", "Mensagem depois de restaurar o chat")
+            stopped = []
+            app._antonio_tts = SimpleNamespace(stop=lambda clear_queue: stopped.append(clear_queue))
             app.send_button.invoke()
+            check(stopped == [True], "novo texto nao cancelou a fila da voz secundaria")
+            app._chat_tts_var.set(False)
+            app._toggle_text_speech()
+            check(stopped == [True, True], "silenciar chat nao parou a voz secundaria")
+            app._antonio_tts = None
             pump(app, 0.08)
             check(app.requests and app.requests[-1][1] == "Mensagem depois de restaurar o chat",
                   "composer deixou de enviar depois das transicoes")

@@ -67,8 +67,9 @@ class MemoryStore:
                 self.conn.close()
             except Exception:
                 pass
-            if not self._ephemeral:
-                self._quarantine_corrupt_database(f"schema: {exc}")
+            if self._ephemeral or not self._is_corruption(exc):
+                raise
+            self._quarantine_corrupt_database(f"schema: {exc}")
             self.conn = self._open_connection()
             self._configure()
             self._create_schema()
@@ -99,6 +100,13 @@ class MemoryStore:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @staticmethod
+    def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is None:
+            return str(exc).lower() in {"database disk image is malformed", "file is not a database"}
+        return (code & 0xff) in {11, 26}  # SQLITE_CORRUPT, SQLITE_NOTADB
+
     def _quick_check_path(self, path: str) -> tuple[bool, str]:
         if not os.path.isfile(path):
             return True, "novo"
@@ -110,8 +118,10 @@ class MemoryStore:
             row = conn.execute("PRAGMA quick_check").fetchone()
             text = str(row[0] if row else "sem resultado")
             return text.lower() == "ok", text
-        except Exception as exc:
-            return False, str(exc)
+        except sqlite3.DatabaseError as exc:
+            if self._is_corruption(exc):
+                return False, str(exc)
+            raise
         finally:
             try:
                 if conn:
@@ -969,73 +979,46 @@ class MemoryStore:
             if len(token) >= 3 and token not in self._stopwords()
         ]
 
-        # Tenta FTS5 primeiro.
-        if getattr(self, "fts_available", False) and tokens:
-            try:
-                fts_query = " OR ".join(
-                    f'"{token.replace(chr(34), "")}"'
-                    for token in tokens[:8]
-                )
+        if not tokens or limit <= 0:
+            return []
 
-                with self._lock:
+        with self._lock:
+            if self.fts_available:
+                fts_query = " OR ".join(f'"{token}"' for token in sorted(tokens)[:8])
+                try:
                     rows = self.conn.execute(
                         """
-                        SELECT
-                            message,
-                            sender,
-                            conversation_id,
-                            message_id,
-                            bm25(messages_fts) AS rank
-                        FROM messages_fts
-                        WHERE messages_fts MATCH ?
-                        ORDER BY rank
-                        LIMIT ?
+                        SELECT m.id, m.conversation_id, m.sender, m.message, m.created_at,
+                               c.title AS conversation_title
+                        FROM (
+                            SELECT message_id, bm25(messages_fts) AS score, rowid
+                            FROM messages_fts WHERE messages_fts MATCH ?
+                            ORDER BY score, rowid LIMIT ?
+                        ) AS hits
+                        JOIN messages m ON m.id = CAST(hits.message_id AS INTEGER)
+                        JOIN conversations c ON c.id = m.conversation_id
+                        ORDER BY hits.score, hits.rowid
                         """,
-                        (fts_query, int(limit))
+                        (fts_query, limit)
                     ).fetchall()
+                    if rows:
+                        return [dict(row) for row in rows]
+                except sqlite3.OperationalError:
+                    pass
 
-                if rows:
-                    return [
-                        {
-                            "message": row["message"],
-                            "sender": row["sender"],
-                            "conversation_id": row["conversation_id"],
-                            "message_id": row["message_id"],
-                        }
-                        for row in rows
-                    ]
-            except Exception:
-                pass
-
-        # Fallback: varre uma janela recente maior e pontua localmente.
-        with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT id, conversation_id, sender, message
-                FROM messages
-                ORDER BY id DESC
-                LIMIT 2000
+                SELECT m.id, m.conversation_id, m.sender, m.message, m.created_at,
+                       c.title AS conversation_title
+                FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                ORDER BY m.id DESC LIMIT 2000
                 """
             ).fetchall()
 
-        scored = []
-
-        for row in rows:
-            score = self._relevance_score(set(tokens), row["message"])
-            if score > 0:
-                scored.append((score, row))
-
+        query_tokens = set(tokens)
+        scored = [(self._relevance_score(query_tokens, row["message"]), row) for row in rows]
         scored.sort(key=lambda item: item[0], reverse=True)
-
-        return [
-            {
-                "message": row["message"],
-                "sender": row["sender"],
-                "conversation_id": row["conversation_id"],
-                "message_id": row["id"],
-            }
-            for score, row in scored[:limit]
-        ]
+        return [dict(row) for score, row in scored[:limit] if score > 0]
 
     def create_reminder(self, task: str, due_at) -> int:
         if hasattr(due_at, "isoformat"):
@@ -1079,59 +1062,21 @@ class MemoryStore:
 
     def search_messages(self, query: str, limit: int = 30) -> List[Dict]:
         """Busca texto em todo o histórico e retorna conversa/data/remetente."""
-        query = (query or "").strip()
-        if not query:
-            return []
-        raw = self._search_history(query, limit=max(limit * 2, 30))
-        result = []
-        seen = set()
-        for item in raw:
-            mid = item.get("message_id")
-            if mid in seen:
-                continue
-            seen.add(mid)
-            with self._lock:
-                row = self.conn.execute(
-                    """
-                    SELECT m.id, m.conversation_id, m.sender, m.message, m.created_at,
-                           c.title AS conversation_title
-                    FROM messages m
-                    JOIN conversations c ON c.id = m.conversation_id
-                    WHERE m.id = ?
-                    """,
-                    (int(mid),)
-                ).fetchone()
-            if row:
-                result.append(dict(row))
-            if len(result) >= limit:
-                break
-        return result
+        return self._search_history(query, limit=int(limit))
 
     def delete_conversation(self, conversation_id: int) -> bool:
-        """Apaga uma conversa e suas mensagens, mantendo outras sessões."""
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT id FROM messages WHERE conversation_id = ?",
-                (int(conversation_id),)
-            ).fetchall()
-            message_ids = [int(r["id"]) for r in rows]
+        """Apaga histórico, índice e seleção ativa numa única transação."""
+        with self._lock, self.conn:
+            if self.fts_available:
+                self.conn.execute(
+                    "DELETE FROM messages_fts WHERE conversation_id = ?",
+                    (str(conversation_id),)
+                )
+            self.conn.execute("DELETE FROM conversations WHERE id = ?", (int(conversation_id),))
             self.conn.execute(
-                "DELETE FROM conversations WHERE id = ?",
-                (int(conversation_id),)
+                "UPDATE settings SET value = '' WHERE key = 'active_conversation_id' AND value = ?",
+                (str(conversation_id),)
             )
-            if getattr(self, "fts_available", False) and message_ids:
-                for mid in message_ids:
-                    try:
-                        self.conn.execute(
-                            "DELETE FROM messages_fts WHERE message_id = ?",
-                            (str(mid),)
-                        )
-                    except Exception:
-                        pass
-            self.conn.commit()
-        active = self.get_setting("active_conversation_id")
-        if active == str(conversation_id):
-            self.set_setting("active_conversation_id", "")
         return True
 
     def rename_conversation(self, conversation_id: int, new_title: str) -> bool:
