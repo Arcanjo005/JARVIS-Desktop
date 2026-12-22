@@ -260,10 +260,10 @@ def main():
                     app.root.destroy()
                 except Exception:
                     pass
-                try:
-                    app.memory_store.close()
-                except Exception:
-                    pass
+                for name in ('experience_engine', 'behavior_memory', 'memory_store'):
+                    service = getattr(app, name, None)
+                    if service is not None:
+                        service.close()
             for key, value in old.items():
                 if value is None:
                     os.environ.pop(key, None)
