@@ -128,11 +128,9 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
     def _create_main_layout(self):
         super()._create_main_layout()
 
-        try:
-            old_header = self.update_button.master
-            old_header.grid_remove()
-        except Exception:
-            old_header = None
+        # Forget CTk geometry metadata too. grid_remove alone is undone on
+        # the next scaling change and brings back the duplicate legacy header.
+        self.update_button.master.grid_forget()
 
         try:
             self.side_panel.configure(width=282, corner_radius=0, fg_color="#020b14", border_width=0)
@@ -199,7 +197,9 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
             pass
 
         try:
-            self._states.grid_remove(); self._wave.grid_remove(); self._hint.grid_remove()
+            self._states.grid_forget()
+            self._wave.grid_forget()
+            self._hint.grid_forget()
         except Exception:
             pass
         try:
@@ -261,7 +261,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         self.root.bind("<Escape>", self._stop_response, add="+")
 
     def _stop_response(self, event=None):
-        if not self.is_processing or getattr(self, "quick_panel_is_open", False):
+        if not self.is_processing or (event is not None and getattr(self, "quick_panel_is_open", False)):
             return
         self._invalidate_active_work()
         self.is_processing = False
@@ -299,7 +299,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         if threading.get_ident() != self._main_thread_id or not hasattr(self, "stop_response_button"):
             return
         if not self.is_processing:
-            self.stop_response_button.grid_remove()
+            self.stop_response_button.grid_forget()
         if str(text).upper() == "ONLINE":
             self.status_label.configure(text="Pronto")
 
@@ -511,8 +511,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
             self._center.grid_rowconfigure(0, weight=0, minsize=0)
         else:
             self._hero.grid()
-            reserve_logical = 300 if logical_w < 850 else 270
-            hero_height = max(150, min(560, (logical_h - reserve_logical) * 0.72))
+            hero_height = max(110, min(285, (logical_h - 330) * .41))
             hero_px = max(1, round(hero_height * scale))
             self._hero.configure(height=hero_px)
             self._center.grid_rowconfigure(0, weight=0, minsize=hero_px)
@@ -541,7 +540,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         self._later("history-layout", 30, self._relayout)
 
     def _place_history(self):
-        self.side_panel.grid_remove()
+        self.side_panel.grid_forget()
         self.side_panel.place_forget()
         pinned = self._wide_layout and not self._history_collapsed
         if pinned:
@@ -552,7 +551,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         if not hasattr(self, "_compact_history_button"):
             return
         if pinned or self._drawer_open:
-            self._compact_history_button.grid_remove()
+            self._compact_history_button.grid_forget()
             self.history_button = self._sidebar_history_button
             self.history_button.configure(text="×" if self._drawer_open else "☰")
         else:

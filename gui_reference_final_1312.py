@@ -341,6 +341,8 @@ class JarvisGUI(ConversationJarvisGUI):
 
     def _switch_conversation(self, conversation_id: int):
         result = super()._switch_conversation(conversation_id)
+        if self._drawer_open and self.active_conversation_id == conversation_id:
+            self._toggle_history()
         try:
             self.root.after_idle(lambda: self._set_reference_chat_visible(True))
         except Exception:
@@ -349,6 +351,8 @@ class JarvisGUI(ConversationJarvisGUI):
 
     def _new_conversation(self):
         result = super()._new_conversation()
+        if self._drawer_open and not self.is_processing:
+            self._toggle_history()
         try:
             self.root.after(40, lambda: self._set_reference_chat_visible(False))
         except Exception:

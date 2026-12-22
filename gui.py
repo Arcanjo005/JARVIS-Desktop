@@ -15,7 +15,7 @@ import math
 import socket
 import unicodedata
 import tkinter as tk
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional, Callable
 from types import SimpleNamespace
@@ -2470,6 +2470,8 @@ class JarvisGUI:
         except Exception:
             pass
         self._invalidate_active_work()
+        self.is_processing = False
+        self._update_status("ONLINE", Config.get_color("success"))
         try:
             if self.voice_engine:
                 self.voice_engine.stop_speaking()
@@ -3167,6 +3169,10 @@ class JarvisGUI:
             return
         if not changed:
             return
+        if self.is_processing and self._active_stream_token:
+            stop = getattr(self, "_stop_response", None)
+            if callable(stop):
+                stop()
         self._update_status("CONFIGURANDO IA", "#5F91FF")
 
         def reload_clients():
@@ -3184,9 +3190,9 @@ class JarvisGUI:
         threading.Thread(target=reload_clients, name="JARVIS-API-RELOAD", daemon=True).start()
 
     def _finish_api_reload(self, ok: bool):
-        self._update_status("ONLINE" if ok else "API CONFIGURADA", Config.get_color("success") if ok else "#F5B942")
+        self._update_status("ONLINE" if ok else "VERIFICAR API", Config.get_color("success") if ok else "#F5B942")
         if ok:
-            messagebox.showinfo("Configurar Gemini", "Chave salva com segurança e Gemini reconectado.")
+            messagebox.showinfo("Configurar Gemini", "Chave salva. Envie uma mensagem para confirmar a resposta do Gemini.")
         else:
             messagebox.showwarning(
                 "Configurar Gemini",
@@ -6982,9 +6988,12 @@ class JarvisGUI:
             if not self.workflow_engine:
                 result = {"success": False, "verified": False, "message": "Motor de rotinas indisponível."}
             else:
+                # Interruption belongs to the running turn. A previous "Parar"
+                # must not leave every subsequent workflow permanently cancelled.
+                token = int(getattr(self._work_thread_context, "token", 0) or 0)
                 result = self.workflow_engine.run(
                     name, self._execute_v8_command_result,
-                    cancelled=lambda: bool(self.goal_executor and self.goal_executor.is_cancelled()),
+                    cancelled=lambda: bool(token and not self._work_is_current(token)),
                     progress=lambda data: self._post_context_ui_call(self._update_agent_hud, data),
                 )
             msg = str(result.get("message") or "Rotina finalizada.")
@@ -7959,6 +7968,9 @@ class JarvisGUI:
                         return
                     if not received_chunks and result:
                         self._queue_stream_chunk_threadsafe(work_token, result)
+                    if not result:
+                        self._post_work_ui_call(work_token, self._discard_streaming_visual)
+                        return
                     self._post_ui_event("stream_finish", work_token, result)
                     trace_success = bool(result) and not getattr(result, "failed", False)
                     finish_experience(trace_success, False)
@@ -8265,24 +8277,79 @@ class JarvisGUI:
         """Only exact local requests, independent of Gemini and V8."""
         message = " ".join(str(message or "").split()).rstrip(".!")
         message_lower = message.casefold()
+        question = message_lower.rstrip("?").strip()
+        if question in {"qual a versão do jarvis", "qual versão do jarvis", "qual sua versão", "versão do jarvis"}:
+            self.add_message(PUBLIC_NAME, f"{PUBLIC_NAME} Desktop {JARVIS_VERSION}", is_jarvis=True)
+            return True
         if message_lower in {"copiar conversa", "copie a conversa", "copiar a conversa"}:
             self._post_context_ui_call(self._copy_conversation)
             return True
 
+        if question in [
+            "listar aliases",
+            "liste os aliases",
+            "aplicativos aprendidos",
+            "listar aplicativos aprendidos"
+        ]:
+            aliases = self.actions.list_app_aliases()
+
+            if not aliases:
+                result = "Nenhum aplicativo ensinado ainda."
+            else:
+                result = "Aliases aprendidos:\n" + "\n".join(
+                    f"- {item['alias']} → {item['display_name']}"
+                    for item in aliases
+                )
+
+            self.add_message(
+                PUBLIC_NAME,
+                result,
+                is_jarvis=True
+            )
+            return True
+
+        if question in [
+            "listar memorias",
+            "listar memórias",
+            "minhas memórias",
+            "o que você sabe sobre mim",
+            "o que voce lembra",
+            "o que você lembra",
+            "o que voce lembra de mim",
+            "o que você lembra de mim"
+        ]:
+            memories = self.memory_store.list_memories(
+                limit=30
+            )
+
+            if not memories:
+                result = "Ainda não tenho memórias persistentes salvas."
+            else:
+                result = "Memórias persistentes:\n" + "\n".join(
+                    f"#{item['id']} - {item['content']}"
+                    for item in memories
+                )
+
+            self.add_message(
+                PUBLIC_NAME,
+                result,
+                is_jarvis=True
+            )
+            return True
+
         reversed_order = re.fullmatch(
-            r"(?:me lembre|lembre-me|crie um lembrete)\s+(?:de|para)\s+(.+?)\s+(?:em|daqui a)\s+(\d+)\s*(minutos?|mins?|horas?)",
+            r"(?:me lembr[ae]|lembre-me|lembre|crie um lembrete)\s+(?:de|para)\s+(.+?)\s+(?:em|daqui a)\s+(\d+)\s*(minutos?|mins?|horas?)",
             message, flags=re.I
         )
         if reversed_order:
             task, amount, unit = reversed_order.groups()
             message = f"me lembre em {amount} {unit} de {task}"
         reminder_match = re.match(
-            r"^(?:me lembre|lembre-me|crie um lembrete)\s+em\s+(\d+)\s*(minutos?|mins?|horas?)\s+(?:de|para)\s+(.+)$",
+            r"^(?:me lembr[ae]|lembre-me|lembre|crie um lembrete)\s+em\s+(\d+)\s*(minutos?|mins?|horas?)\s+(?:de|para)\s+(.+)$",
             message,
             flags=re.I
         )
         if reminder_match:
-            from datetime import datetime, timedelta
             if len(reminder_match.group(1)) > 6 or not int(reminder_match.group(1)):
                 self.add_message(PUBLIC_NAME, "Informe um intervalo positivo de até seis dígitos.", is_jarvis=True)
                 return True
@@ -8295,14 +8362,23 @@ class JarvisGUI:
             self.add_message(PUBLIC_NAME, f"Lembrete #{rid} salvo para {due.strftime('%d/%m às %H:%M')}: {task}", is_jarvis=True)
             return True
 
-        if message_lower in ["meus lembretes", "listar lembretes", "liste meus lembretes"]:
+        if question in {
+            "meus lembretes", "listar lembretes", "liste meus lembretes", "listar meus lembretes",
+            "quais são meus lembretes", "quais sao meus lembretes", "quais são os meus lembretes",
+            "me mostre os lembretes", "tenho algum lembrete", "lembretes pendentes",
+        }:
             items = self.memory_store.list_pending_reminders()
             if not items:
                 result = "Você não tem lembretes pendentes."
             else:
                 lines = ["Lembretes pendentes:"]
                 for item in items:
-                    lines.append(f"- #{item['id']} {item['due_at']}: {item['task']}")
+                    due_label = str(item["due_at"])
+                    try:
+                        due_label = datetime.fromisoformat(due_label).strftime("%d/%m às %H:%M")
+                    except ValueError:
+                        pass
+                    lines.append(f"- #{item['id']} {due_label} • {item['task']}")
                 result = "\n".join(lines)
             self.add_message(PUBLIC_NAME, result, is_jarvis=True)
             return True
@@ -9086,56 +9162,6 @@ class JarvisGUI:
         if starts_with_any(forget_prefixes):
             alias = remove_prefix(forget_prefixes).strip()
             self.add_message(PUBLIC_NAME, self.actions.forget_app_alias(alias), is_jarvis=True)
-            return True
-
-        if message_lower in [
-            "listar aliases",
-            "liste os aliases",
-            "aplicativos aprendidos",
-            "listar aplicativos aprendidos"
-        ]:
-            aliases = self.actions.list_app_aliases()
-
-            if not aliases:
-                result = "Nenhum aplicativo ensinado ainda."
-            else:
-                result = "Aliases aprendidos:\n" + "\n".join(
-                    f"- {item['alias']} → {item['display_name']}"
-                    for item in aliases
-                )
-
-            self.add_message(
-                PUBLIC_NAME,
-                result,
-                is_jarvis=True
-            )
-            return True
-
-        if message_lower in [
-            "listar memorias",
-            "listar memórias",
-            "o que voce lembra",
-            "o que você lembra",
-            "o que voce lembra de mim",
-            "o que você lembra de mim"
-        ]:
-            memories = self.memory_store.list_memories(
-                limit=30
-            )
-
-            if not memories:
-                result = "Ainda não tenho memórias persistentes salvas."
-            else:
-                result = "Memórias persistentes:\n" + "\n".join(
-                    f"#{item['id']} - {item['content']}"
-                    for item in memories
-                )
-
-            self.add_message(
-                PUBLIC_NAME,
-                result,
-                is_jarvis=True
-            )
             return True
 
         memory_delete_match = re.fullmatch(

@@ -1,6 +1,6 @@
 """Tests of the production core, shell and local handlers. No account or device required."""
 import threading
-import time
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -11,6 +11,8 @@ from gui import route_v8
 from gui_reference_release_1312 import JarvisGUI
 from jarvis_plugins import PluginManager
 from memory_store import MemoryStore
+from workflow_engine import WorkflowEngine
+import first_run_setup
 
 QUESTION = "Como funciona a memória RAM?"
 
@@ -256,6 +258,49 @@ class DesktopTests(unittest.TestCase):
             self.assertIn(greeting, self.app._local_social_reply(greeting).lower())
         self.assertIn("v8:date", route_v8("que dia é hoje").commands)
 
+    def test_reminder_queries_and_names(self):
+        self.assertTrue(self.app._handle_desktop_shortcut("me lembra de estudar em 15 minutos"))
+        self.assertTrue(self.app._handle_desktop_shortcut("quais são meus lembretes?"))
+        self.assertIn("estudar", self.app.add_message.call_args.args[1])
+        self.assertTrue(self.app._handle_desktop_shortcut("o que você lembra de mim?"))
+        for query in ("como me chamo?", "qual é o meu nome?", "qual o meu nome?", "você se lembra do meu nome?"):
+            self.assertEqual(route_v8(query).commands, ["v8:user_name:status"])
+
+    def test_backlog_acknowledged_only_after_delivery(self):
+        app = self.app
+        app.root = Mock()
+        app._v123_start_worker = lambda _, worker: worker()
+        app._post_ui_call = Mock()
+        app._exit_requested = False
+        for i in range(27):
+            app.memory_store.create_reminder(f"pendência {i}", "2001-01-01T00:00:00")
+        app._start_persistent_reminder_watcher()
+        for count in (27, 7):
+            launch = app.root.after.call_args.args[1]
+            launch()
+            self.assertEqual(len(app.memory_store.due_reminders()), count)
+            app._post_ui_call.call_args.args[0]()
+        self.assertEqual(len(app.memory_store.due_reminders()), 0)
+        self.assertEqual(app.add_message.call_count, 27)
+
+    def test_interrupted_turn_does_not_break_next_workflow(self):
+        app = self.app
+        app._post_context_ui_call = Mock()
+        app._work_generation_lock = threading.Lock()
+        app._work_generation = 1
+        app._work_thread_context = NS(token=1)
+        app.goal_executor = Mock()
+        app.goal_executor.is_cancelled.return_value = True
+        with tempfile.TemporaryDirectory() as td:
+            app.workflow_engine = WorkflowEngine(td)
+            app.workflow_engine.start_recording("horário")
+            self.assertTrue(app.workflow_engine.record_command("v8:time", True, True))
+            app.workflow_engine.stop_recording()
+            result = app._execute_v8_command_result("v8:workflow:run:horário")
+            self.assertTrue(result["success"], result)
+            app._invalidate_active_work()
+            self.assertFalse(app._execute_v8_command_result("v8:workflow:run:horário")["success"])
+
     def test_boot_jobs_in_stages(self):
         app = self.app
         app.core = Mock()
@@ -272,6 +317,25 @@ class DesktopTests(unittest.TestCase):
         jobs = {call.args[0] for call in app._v123_start_worker.call_args_list}
         self.assertTrue({"JARVIS-BOOT-LEARNING", "JARVIS-BOOT-ADVANCED", "JARVIS-BOOT-APPINDEX"} <= jobs)
         self.assertNotIn("JARVIS-BOOT-VOICE", jobs)
+
+
+class SetupTests(unittest.TestCase):
+    @patch("first_run_setup.requests.get")
+    def test_key_check_uses_the_chat_model(self, get):
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"supportedGenerationMethods": ["generateContent"]}
+        key = "synthetic-for-local-tests-only"
+        self.assertTrue(first_run_setup.test_gemini_api_key(key)[0])
+        self.assertTrue(get.call_args.args[0].endswith("/" + JarvisCore.FAST_MODEL))
+        self.assertNotIn(key, get.call_args.args[0])
+        get.return_value.json.return_value = {"supportedGenerationMethods": ["embedContent"]}
+        self.assertFalse(first_run_setup.test_gemini_api_key(key)[0])
+
+    @patch("first_run_setup.requests.get")
+    def test_setup_never_reports_quota_or_access_error_as_success(self, get):
+        for status in (400, 401, 403, 404, 429, 500):
+            get.return_value.status_code = status
+            self.assertFalse(first_run_setup.test_gemini_api_key("synthetic-for-local-tests-only")[0])
 
 
 if __name__ == "__main__":

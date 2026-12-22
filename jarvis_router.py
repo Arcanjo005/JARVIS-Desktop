@@ -504,7 +504,12 @@ class V8Router:
         # apenas como contexto de tratamento daquela sessão.
         if key in {"esquece meu nome", "esqueca meu nome", "nao use meu nome", "pare de usar meu nome"}:
             return _make_route("local", ["v8:user_name:clear"], "SESSION_IDENTITY")
-        if key in {"qual nome voce esta usando", "como voce esta me chamando", "qual e meu nome aqui", "quem sou eu", "qual e meu nome", "voce lembra meu nome"}:
+        if key in {
+            "qual nome voce esta usando", "como voce esta me chamando", "qual e meu nome aqui",
+            "quem sou eu", "qual e meu nome", "voce lembra meu nome", "como me chamo",
+            "qual o meu nome", "qual e o meu nome", "qual meu nome", "como eu me chamo",
+            "voce se lembra do meu nome", "voce lembra do meu nome",
+        }:
             return _make_route("local", ["v8:user_name:status"], "SESSION_IDENTITY")
         m_name = re.match(
             r"^(?:me chama de|me chame de|pode me chamar de|pode me chama de|me trate como|meu nome (?:e|é))(?:\s+o)?\s+([A-Za-zÀ-ÖØ-öø-ÿ'’ -]{1,48})[.!?]*$",
