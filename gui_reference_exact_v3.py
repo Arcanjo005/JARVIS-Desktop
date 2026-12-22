@@ -197,6 +197,12 @@ class JarvisGUI(BaseJarvisGUI):
         self.chat_scroll.pack(fill="both", expand=True, padx=4, pady=4)
         self.chat_display = None
         self._install_chat_mousewheel()
+        # When the viewport shrinks or wrapped messages change height, keep
+        # the newest reply visible. Scrolling up deliberately disables follow.
+        canvas = self.chat_scroll._parent_canvas
+        canvas.bind("<Configure>", self._on_chat_geometry, add="+")
+        self.chat_scroll.bind("<Configure>", self._on_chat_geometry, add="+")
+        self.chat_scroll._scrollbar.configure(command=self._on_chat_scrollbar)
         self._states = ctk.CTkFrame(self._center, fg_color="transparent")
         self._states.grid(row=4, column=0, sticky="ew")
         self._state_labels = {}
@@ -282,6 +288,16 @@ class JarvisGUI(BaseJarvisGUI):
         self.send_button = self._button(self.input_shell, "Enviar", self.send_message, 62)
         self.send_button.configure(fg_color="#159bce", hover_color="#39bcec")
         self.send_button.grid(row=0, column=3, padx=(3, 7), pady=7)
+
+    def _on_chat_geometry(self, event=None):
+        if self._chat_auto_scroll and not self._ui_disposed:
+            self._schedule_chat_scroll(delay=100)
+
+    def _on_chat_scrollbar(self, *args):
+        canvas = self.chat_scroll._parent_canvas
+        canvas.yview(*args)
+        self._chat_auto_scroll = canvas.yview()[1] >= 0.992
+        self._chat_manual_scroll_until = 0.0 if self._chat_auto_scroll else time.monotonic() + 0.85
 
     def _on_root_size(self, event):
         if event.widget is self.root and not self._ui_disposed:
