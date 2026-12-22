@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import tempfile
+import threading
+import traceback
+import unittest
+from unittest.mock import Mock, patch
 import time
 from types import SimpleNamespace
 
 from PIL import ImageGrab
 
 from gui_reference_release_1312 import JarvisGUI
-from jarvis_ui_selftest import CaptureLogger
+from core import JarvisCore
+from gui_reference_exact_v3 import MessageText
+from jarvis_ui_selftest import CaptureLogger, walk
 
 ROOT = Path(__file__).resolve().parent
 
@@ -29,10 +36,25 @@ class ReferenceTestApplication(JarvisGUI):
     def _v136_schedule_prewarm(self):
         pass
 
-    def _process_message(self, message, source="text"):
-        token = self._begin_work_generation()
-        self.requests.append((token, message, source))
-        return token
+class OfflineModels:
+    """Replace only the remote transport. Keep dispatch, Tk events and SQLite real."""
+
+    def __init__(self):
+        self.prompts = []
+        self.stall = False
+        self.release = threading.Event()
+        self.started = threading.Event()
+
+    def generate_content_stream(self, **kwargs):
+        self.prompts.append(kwargs["contents"])
+        if self.stall:
+            self.started.set()
+            self.release.wait(8)
+            yield SimpleNamespace(text="TRECHO ATRASADO")
+            return
+        yield SimpleNamespace(text="A luz viaja muito mais rápido que o som. ")
+        time.sleep(.09)
+        yield SimpleNamespace(text="Por isso vemos o relâmpago antes de ouvir o trovão.")
 
 
 def pump(app, seconds=0.2):
@@ -48,7 +70,41 @@ def check(value, message):
         raise AssertionError(message)
 
 
+def wait_for(app, predicate, label, timeout=8):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pump(app, .035)
+        if predicate():
+            return
+    raise AssertionError(label + " - " + repr(app.logger.errors) + repr(app.chat_history[-2:]))
+
+
+def send(app, text, enter=False, wait=True):
+    app._composer_focus_in()
+    app.text_input.delete("1.0", "end")
+    app.text_input.insert("1.0", text)
+    if enter:
+        app.text_input._textbox.focus_force()
+        pump(app, .05)
+        app.text_input._textbox.event_generate("<Return>")
+    else:
+        app.send_button.invoke()
+    if wait:
+        wait_for(app, lambda: not app.is_processing, "turno preso")
+        pump(app, .16)
+        check(not app._composer_text().strip(), "compositor não esvaziou")
+        check(app.streaming_label is None, "bolha órfã após o envio")
+
+
+def capture(app, evidence, name):
+    x, y = app.root.winfo_rootx(), app.root.winfo_rooty()
+    w, h = app.root.winfo_width(), app.root.winfo_height()
+    ImageGrab.grab(bbox=(x, y, x+w, y+h)).save(evidence / name)
+
+
 def main():
+    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
+    check(unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful(), "regressões de chat e memória")
     evidence = ROOT / "validation"
     evidence.mkdir(exist_ok=True)
     old = {key: os.environ.get(key) for key in ("JARVIS_APP_DIR", "LOCALAPPDATA", "GEMINI_API_KEY")}
@@ -59,9 +115,17 @@ def main():
         os.environ["LOCALAPPDATA"] = td
         os.environ.pop("GEMINI_API_KEY", None)
         try:
-            app = ReferenceTestApplication(logger, SimpleNamespace(), SimpleNamespace())
-            app.requests = []
-            app.root.geometry("1360x820")
+            shutil.copytree(ROOT / "plugins", Path(td) / "plugins")
+            with patch.object(JarvisCore, "_load_api_key"):
+                core = JarvisCore(logger)
+            models = OfflineModels()
+            core.api_key = "offline-example"
+            core._make_gemini_client = lambda: SimpleNamespace(models=models, close=lambda: None)
+            actions = Mock()
+            app = ReferenceTestApplication(logger, actions, core)
+            callbacks = []
+            app.root.report_callback_exception = lambda *exc: callbacks.append("".join(traceback.format_exception(*exc)))
+            app.root.geometry("1360x820+0+0")
             pump(app, 1.0)
 
             check(app._reference_scene_source is not None, "scene 1440p real nao foi carregada")
@@ -76,47 +140,88 @@ def main():
             pump(app, 0.12)
             check(app._reference_chat_panel.winfo_viewable(), "chat foi ocultado por transicao de home")
 
-            app.add_message("Voce", "TESTE-CHAT-VISIVEL", is_user=True)
-            pump(app, 0.22)
-            check(app._reference_chat_panel.winfo_viewable(), "chat nao permaneceu visivel ao receber mensagem")
-            check(any("TESTE-CHAT-VISIVEL" in row.get("message", "") for row in app.chat_history),
-                  "mensagem nao entrou no historico real")
-
-            # New and saved conversations must both keep the real chat surface.
-            conversation_id = app.active_conversation_id
-            app._new_conversation()
-            pump(app, 0.12)
-            check(app._reference_chat_panel.winfo_viewable(), "nova conversa ocultou o chat")
-            app._switch_conversation(conversation_id)
-            pump(app, 0.28)
-            check(app._reference_chat_panel.winfo_viewable(), "historico nao manteve o chat visivel")
-
-            # Composer stays interactive after all conversation transitions.
-            app._composer_focus_in()
-            app.text_input.delete("1.0", "end")
-            app.text_input.insert("1.0", "Mensagem depois de restaurar o chat")
+            question = "Qual a diferença entre som e luz?"
+            answer = "A luz viaja muito mais rápido que o som. Por isso vemos o relâmpago antes de ouvir o trovão."
             stopped = []
             app._antonio_tts = SimpleNamespace(stop=lambda clear_queue: stopped.append(clear_queue))
-            app.send_button.invoke()
-            check(stopped == [True], "novo texto nao cancelou a fila da voz secundaria")
             app._chat_tts_var.set(False)
             app._toggle_text_speech()
-            check(stopped == [True, True], "silenciar chat nao parou a voz secundaria")
-            app._antonio_tts = None
-            pump(app, 0.08)
-            check(app.requests and app.requests[-1][1] == "Mensagem depois de restaurar o chat",
-                  "composer deixou de enviar depois das transicoes")
+            check(stopped == [True], "silenciar chat não parou a voz secundária")
+            send(app, question)
+            check(stopped == [True, True], "novo texto não cancelou a fila da voz secundária")
+            check(app.chat_history[-1]["message"] == answer, "resposta não chegou ao controlador")
+            check(len(models.prompts) == 1 and question in models.prompts[0], "prompt não chegou ao modelo")
+            conversation_id = app.active_conversation_id
+            rows = app.memory_store.load_messages(conversation_id)
+            for value in (question, answer):
+                check(sum(row["message"] == value for row in rows) == 1, "persistência incorreta de " + value)
+            check(any(isinstance(w, MessageText) and w.winfo_viewable() and answer == w.get("1.0", "end-1c")
+                      and w.winfo_height() > 25 for w in walk(app.chat_scroll)), "resposta invisível")
+            for width, height in ((1360, 820), (1024, 680), (800, 600), (620, 440), (1180, 740)):
+                app.root.geometry(f"{width}x{height}+0+0")
+                pump(app, .55)
+                canvas = app.chat_scroll._parent_canvas
+                check(int(canvas.grid_info()["row"]) == 0, "canvas deslocado da linha de expansão")
+                check(canvas.winfo_viewable() and canvas.winfo_width() > 320 and canvas.winfo_height() >= 120,
+                      f"área de leitura insuficiente em {width}x{height}: {canvas.winfo_geometry()}")
+                check(canvas.winfo_height() >= app._reference_chat_panel.winfo_height() - 100,
+                      "o painel visível não contém a conversa")
+                for control in (app.text_input, app.send_button, app.history_button, app._reference_settings_button):
+                    check(control.winfo_viewable(), "controle oculto " + str(control))
+                capture(app, evidence, f"chat-{width}.png")
 
-            # Capture the actual final shell as CI evidence.
-            x, y = app.root.winfo_rootx(), app.root.winfo_rooty()
-            w, h = app.root.winfo_width(), app.root.winfo_height()
-            if w > 20 and h > 20:
-                ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(evidence / "reference-1312-smoke.png")
+            app.history_button.invoke()
+            pump(app)
+            check(not app.side_panel.winfo_viewable() and app.history_button.winfo_viewable(), "histórico sem retorno")
+            app.history_button.invoke()
+            pump(app)
+            check(app.side_panel.winfo_viewable(), "histórico não reabriu")
+            app._new_conversation()
+            pump(app)
+            check(app._reference_chat_panel.winfo_viewable(), "nova conversa ocultou o chat")
+            app.reference_search_entry.insert(0, "relâmpago")
+            app._open_first_match()
+            pump(app, .45)
+            check(app.active_conversation_id == conversation_id and
+                  any(row["message"] == answer for row in app.chat_history), "busca ou restauração falhou")
+            app._clear_filter()
+            send(app, "bom dia", enter=True)
+            check("Bom dia" in app.chat_history[-1]["message"], "Enter ou saudação falhou")
+            send(app, "teste plugin")
+            check("plugins" in app.chat_history[-1]["message"], "plugin deixou de responder")
+            send(app, "me lembre de beber água em 10 minutos")
+            check("salvo" in app.chat_history[-1]["message"], "lembrete não foi criado")
+            send(app, "listar lembretes")
+            check("beber água" in app.chat_history[-1]["message"], "lembrete não foi listado")
+            send(app, "não abra o chrome")
+            check("Não vou executar" in app.chat_history[-1]["message"], "negação não respeitada")
+            actions.open_application.assert_not_called()
+            check(len(models.prompts) == 1, "comando local enviado para a IA")
+
+            models.stall = True
+            send(app, "Me conte uma curiosidade sobre planetas", wait=False)
+            wait_for(app, models.started.is_set, "stream não iniciou")
+            check(app.stop_response_button.winfo_viewable(), "botão Parar não apareceu")
+            app.stop_response_button.invoke()
+            models.stall = False
+            models.release.set()
+            pump(app)
+            check(not app.is_processing and app.streaming_label is None, "cancelamento não liberou o chat")
+            core.api_key = None
+            retry_question = "Explique a fotossíntese de maneira simples"
+            send(app, retry_question)
+            check("clique em API" in app.chat_history[-1]["message"], "chave ausente sem orientação")
+            core.api_key = "offline-example"
+            send(app, "tenta de novo")
+            check(retry_question in models.prompts[-1] and not app._last_failed_request, "repetição incorreta")
+            check(not any("TRECHO ATRASADO" in str(row) for row in app.chat_history), "resposta cancelada reapareceu")
+            check(not callbacks, "falha de callback Tk: " + repr(callbacks))
 
             check(not logger.errors, "erros de controller/Tk: " + repr(logger.errors))
             print("JARVIS REFERENCE UI SMOKE: PASS")
         finally:
             if app is not None:
+                models.release.set()
                 try:
                     app._orb_worker.close()
                 except Exception:

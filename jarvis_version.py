@@ -1,8 +1,8 @@
 """Canonical public version identity for JARVIS Desktop."""
 from jarvis_identity import PUBLIC_NAME, WAKE_NAME, LEGACY_NAME
 
-VERSION = "1.3.5"
-BUILD = "2026.09.14-desktop.responsive.1"
+VERSION = "1.3.15"
+BUILD = "2026.12.22-desktop.chat.1"
 CHANNEL = "stable"
 INTERNAL_NAME = "JARVIS"
 

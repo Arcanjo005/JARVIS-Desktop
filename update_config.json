@@ -7,5 +7,5 @@
   "hot_updates_enabled": true,
   "hot_update_asset_prefix": "JARVIS_HotUpdate_",
   "runtime_api": 1,
-  "bootstrap_version": "1.2.8"
+  "bootstrap_version": "1.3.15"
 }

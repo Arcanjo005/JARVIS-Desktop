@@ -206,6 +206,13 @@ class MediaContextEngine:
             pass
         return MediaSnapshot(**snap.to_dict())
 
+    def cached(self) -> Dict[str, Any]:
+        """Snapshot for chat. Never enumerate desktop windows on a text turn."""
+        with self._lock:
+            if time.time() - self._last.updated_at > self.TTL:
+                return {}
+            return self._last.to_dict()
+
     def current(self) -> Dict[str, Any]:
         return self.refresh().to_dict()
 

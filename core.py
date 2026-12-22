@@ -33,8 +33,16 @@ from jarvis_version import PUBLIC_NAME
 from secure_settings import bootstrap_secrets_to_env, load_gemini_api_key
 
 
+class ChatFailure(str):
+    """Displayable failure, never a completed answer for memory or cache."""
+
+    failed = True
+
+
 class JarvisCore:
     """Núcleo de IA do JARVIS com foco em baixa latência."""
+
+    MANAGES_STREAM_RETRIES = True
 
     FAST_MODEL = "gemini-3.5-flash-lite"
     # Não use timeout curto no HttpOptions do SDK: algumas versões do
@@ -48,8 +56,8 @@ class JarvisCore:
     # sem significar falha. Mantemos um aviso "soft" cedo, mas só abandonamos
     # o turno no limite "hard". Voz conserva o endpoint agressivo próprio.
     FIRST_TOKEN_SOFT_MS = max(1800, min(int(os.getenv("JARVIS_GEMINI_SOFT_FIRST_TOKEN_MS", "2600")), 5000))
-    FIRST_TOKEN_TIMEOUT_MS = max(4200, min(int(os.getenv("JARVIS_GEMINI_FIRST_TOKEN_MS", "5600")), 9000))
-    TOTAL_RESPONSE_TIMEOUT_MS = max(4500, min(int(os.getenv("JARVIS_GEMINI_TOTAL_MS", str(LEGACY_GEMINI_TIMEOUT_MS or 9000))), 20000))
+    FIRST_TOKEN_TIMEOUT_MS = max(4200, min(int(os.getenv("JARVIS_GEMINI_FIRST_TOKEN_MS", "13000")), 25000))
+    TOTAL_RESPONSE_TIMEOUT_MS = max(4500, min(int(os.getenv("JARVIS_GEMINI_TOTAL_MS", str(LEGACY_GEMINI_TIMEOUT_MS or 45000))), 90000))
     GEMINI_COOLDOWN_S = max(2.0, min(float(os.getenv("JARVIS_GEMINI_COOLDOWN_S", "8.0")), 30.0))
     # 13.11.6: microturnos puramente sociais podem ser resolvidos localmente.
     # Isso evita uma ida ao Gemini para respostas deterministicas de 1 linha.
@@ -122,8 +130,13 @@ class JarvisCore:
 
     def reload_api_key(self) -> bool:
         """Recarrega a credencial após o usuário alterá-la na interface."""
+        self.cancel_active_response("alteração de credencial")
+        self._gemini_disabled_until = 0.0
+        with self._response_cache_lock:
+            self._response_cache.clear()
         old_client = self.client
         self.client = None
+        self.api_key = None
         self.auth_error_message = None
         self.vision_enabled = False
         self._load_api_key()
@@ -170,7 +183,7 @@ class JarvisCore:
         if not self.api_key:
             self.auth_error_message = (
                 "Não encontrei uma chave válida do Gemini. "
-                "Use o botão API para configurar sua chave."
+                "Clique em API ao lado de Enviar para configurar a chave."
             )
             self.vision_enabled = False
             return
@@ -255,26 +268,6 @@ class JarvisCore:
             daemon=True,
         ).start()
 
-    def _refresh_gemini_client(self, old_client=None) -> bool:
-        """Troca o transporte remoto sem bloquear o próximo turno."""
-        if not self.api_key:
-            return False
-        if old_client is None:
-            old_client = self.client
-        try:
-            fresh = self._make_gemini_client()
-            self.client = fresh
-            self.vision_enabled = True
-            self.auth_error_message = None
-            if old_client is not None and old_client is not fresh:
-                self._close_gemini_client_async(old_client)
-            return True
-        except Exception as exc:
-            self.logger.error(exc, "Falha ao recriar cliente Gemini", "CORE")
-            if old_client is not None:
-                self.client = old_client
-            return False
-
     def _begin_gemini_generation(self, stop_event, request_client) -> int:
         """Registra um turno remoto novo e invalida qualquer geração anterior."""
         old_stop = None
@@ -314,36 +307,17 @@ class JarvisCore:
             self._gemini_inflight.clear()
 
     def _abandon_gemini_generation(self, generation: int, request_client, reason: str) -> None:
-        """Abandona de verdade um stream preso e prepara conexão limpa para o próximo turno."""
-        should_refresh = False
+        """Detach immediately. Client construction must never block the Tk thread."""
         with self._gemini_state_lock:
-            if self._gemini_active_generation == generation:
-                self._gemini_active_generation = 0
-                self._gemini_active_stop = None
-                self._gemini_active_client = None
-                self._gemini_active_started = 0.0
-                self._gemini_inflight.clear()
-                should_refresh = True
-        if should_refresh:
-            self.logger.warning(f"Gemini remoto abandonado ({reason}); transporte sera renovado.", "CORE")
-            # Cria primeiro o cliente novo e fecha o antigo em background. Assim
-            # a próxima pergunta não herda a conexão presa.
-            self._refresh_gemini_client(old_client=request_client)
-
-    def _preempt_active_gemini(self) -> None:
-        """Um turno novo sempre pode substituir uma resposta remota antiga."""
-        with self._gemini_state_lock:
-            active = self._gemini_active_generation
-            stop = self._gemini_active_stop
-            client = self._gemini_active_client
-        if not active:
-            return
-        try:
-            if stop is not None:
-                stop.set()
-        except Exception:
-            pass
-        self._abandon_gemini_generation(active, client, "novo turno")
+            if generation != self._gemini_active_generation:
+                return
+            if self._gemini_active_stop is not None:
+                self._gemini_active_stop.set()
+            if self.client is request_client:
+                self.client = None
+                self.vision_enabled = False
+            self._finish_gemini_generation(generation)
+        self._close_gemini_client_async(request_client)
 
     def cancel_active_response(self, reason: str = "cancelado pela interface") -> bool:
         """Cancela o stream remoto ativo sem expor detalhes do transporte à GUI."""
@@ -450,7 +424,7 @@ class JarvisCore:
             "analise profundamente"
         ]
 
-        wants_detail = any(
+        wants_detail = getattr(self, "jarvis_detail_mode", False) or any(
             keyword in message.lower()
             for keyword in detail_keywords
         )
@@ -588,16 +562,12 @@ class JarvisCore:
             "um pouco mais longa"
         ]
 
-        wants_detail = any(
+        wants_detail = getattr(self, "jarvis_detail_mode", False) or any(
             keyword in message.lower()
             for keyword in detail_keywords
         )
 
-        # Respostas normais terminam mais cedo e entram no streaming/TTS com
-        # menos cauda. Pedidos explicitamente detalhados continuam amplos.
-        # 13.11.6: conversa comum raramente precisa de 384 tokens. Um teto menor
-        # reduz cauda e deixa o TTS terminar mais cedo sem encurtar pedidos detalhados.
-        max_tokens = 4096 if wants_detail else 320
+        max_tokens = 4096 if wants_detail else (320 if getattr(self, "jarvis_fast_mode", False) else 1024)
         self._load_genai_sdk()
 
         return types.GenerateContentConfig(
@@ -625,22 +595,10 @@ class JarvisCore:
 
         Internamente usa streaming e junta os chunks.
         """
-        chunks = []
-
-        result = self.process_message_stream(
-            message,
-            conversation_history,
-            memories,
-            system_commands_info,
-            on_chunk=chunks.append,
-            speaker_name=speaker_name,
-            source=source,
+        return self.process_message_stream(
+            message, conversation_history, memories, system_commands_info,
+            speaker_name=speaker_name, source=source
         )
-
-        if chunks:
-            return self._clean_response("".join(chunks))
-
-        return result
 
     # =========================================================
     # PROCESSAMENTO COM STREAMING
@@ -882,8 +840,58 @@ class JarvisCore:
             out_queue.put(("done", None))
         except Exception as exc:
             out_queue.put(("error", exc))
-        finally:
-            self._finish_gemini_generation(generation)
+
+    @staticmethod
+    def _remote_failure(exc):
+        # Never echo SDK exception text, which may contain credentials or URLs.
+        detail = f"{getattr(exc, 'code', '')} {type(exc).__name__} {exc}".lower()
+        if re.search(r"\b(?:401|403)\b|api[_ ]?key[_ ]?(?:invalid|expired)|invalid api key|permission_denied|unauthenticated|api key not valid", detail):
+            return "auth", "O Gemini recusou a chave ou o acesso ao modelo. Clique em API para revisar a configuração."
+        if re.search(r"\b429\b|resource_exhausted|quota|rate limit", detail):
+            return "quota", "O limite de uso do Gemini foi atingido. Aguarde um pouco ou confira a cota da sua chave."
+        if re.search(r"\b404\b|not_found", detail):
+            return "model", "O modelo de IA configurado não está disponível para esta chave. Verifique o acesso em API."
+        if re.search(r"\b400\b|invalid_argument", detail):
+            return "request", "O Gemini recusou a solicitação. Tente uma pergunta mais curta ou abra uma nova conversa."
+        if re.search(r"\b(?:408|500|502|503|504)\b|temporar|unavailable|overload|connect|timeout|timed out|network|deadline|readerror|reset by peer", detail):
+            return "transient", "A conexão com o Gemini foi interrompida. Confira a internet e tente de novo."
+        return "service", "Não consegui obter uma resposta do Gemini. Verifique a conexão e a configuração em API."
+
+    def _read_stream(self, client, generation, prompt, config, stop, deadline, first_wait, chunks, on_chunk):
+        events = queue.Queue()
+        threading.Thread(
+            target=self._stream_worker,
+            args=(client, generation, prompt, config, events, stop),
+            name=f"JARVIS-GEMINI-STREAM-{generation}", daemon=True,
+        ).start()
+        first_deadline = time.monotonic() + first_wait
+        while not stop.is_set():
+            remaining = (deadline if chunks else min(first_deadline, deadline)) - time.monotonic()
+            if remaining <= 0:
+                return "transient", "O Gemini demorou para responder. Você pode tentar de novo."
+            try:
+                kind, payload = events.get(timeout=min(0.08, remaining))
+            except queue.Empty:
+                continue
+            if stop.is_set():
+                break
+            if kind == "error":
+                return self._remote_failure(payload)
+            if kind == "done":
+                if "".join(chunks).strip():
+                    return None
+                return "empty", "O Gemini devolveu uma resposta vazia. Tente reformular a pergunta."
+            if not chunks and not payload.strip():
+                continue
+            if not chunks:
+                self.last_first_token_ms = round((time.monotonic() - self._gemini_active_started) * 1000)
+            chunks.append(payload)
+            if callable(on_chunk):
+                try:
+                    on_chunk(payload)
+                except Exception as exc:
+                    self.logger.warning(f"Falha ao mostrar trecho: {type(exc).__name__}", "CORE")
+        return "cancelled", ""
 
     def process_message_stream(
         self,
@@ -896,224 +904,107 @@ class JarvisCore:
         speaker_name: str = "",
         source: str = "text",
     ) -> str:
-        """Streaming com watchdog de primeiro token e circuit breaker.
-
-        O transporte do SDK fica sem timeout curto; esta camada decide quando
-        abandonar visualmente um turno, sem congelar a GUI nem expor mensagens
-        técnicas como "Gemini demorou".
-        """
+        """One generation owns the deadline, retries, transfer and final result."""
         instant = self._instant_conversation_response(
             message, speaker_name=speaker_name, conversation_history=conversation_history
         )
-        if instant:
-            self.logger.system("Microturno conversacional resolvido localmente.", "CORE")
+        use_cache = not (getattr(self, "jarvis_detail_mode", False) or
+                         getattr(self, "jarvis_fast_mode", False) or memories)
+        local = instant or (self._cache_get(message, speaker_name) if use_cache else "")
+        if local:
             if callable(on_chunk):
-                try:
-                    on_chunk(instant)
-                except Exception:
-                    pass
-            return instant
+                on_chunk(local)
+            return local
 
-        cached = self._cache_get(message, speaker_name=speaker_name)
-        if cached:
-            self.logger.system("Resposta semântica reutilizada do cache local.", "CORE")
-            if callable(on_chunk):
-                try:
-                    on_chunk(cached)
-                except Exception:
-                    pass
-            return cached
+        if not self.api_key:
+            return ChatFailure("Para conversar com a IA, clique em API ao lado de Enviar e configure a chave do Gemini. Os comandos locais continuam disponíveis.")
+        if self.has_auth_error():
+            return ChatFailure(self.get_auth_error_message())
+        if time.monotonic() < self._gemini_disabled_until:
+            return ChatFailure("O limite de uso do Gemini foi atingido. Aguarde um pouco antes de tentar de novo.")
 
-        if self.client is None and self.api_key is not None:
-            self._ensure_client()
-        if not self.is_available():
-            return self._local_degraded_response(message, source=source)
+        voice = str(source).lower() == "voice"
+        started = time.monotonic()
+        deadline = started + (12 if voice else self.TOTAL_RESPONSE_TIMEOUT_MS / 1000)
+        first_wait = 5 if voice else self.FIRST_TOKEN_TIMEOUT_MS / 1000
+        stop = threading.Event()
+        # The optional predicate belongs to the originating GUI work token.
+        # A delayed worker cannot take ownership from a newer message.
+        current = getattr(on_chunk, "is_current", None)
+        with self._gemini_state_lock:
+            if callable(current) and not current():
+                return ""
+            self.cancel_active_response("novo turno")
+            generation = self._begin_gemini_generation(stop, None)
 
-        now = time.monotonic()
-        if now < float(self._gemini_disabled_until or 0.0):
-            return self._local_degraded_response(message, source=source)
-
-        # Um comando/pergunta novo não fica refém de uma thread remota antiga.
-        # Se ainda houver uma geração ativa, ela é invalidada e o transporte é
-        # renovado antes de iniciar o novo turno.
-        self._preempt_active_gemini()
-
-        request_started = time.monotonic()
-        self.logger.system("Enviando requisição rápida para API Gemini...", "CORE")
-        prompt = self._prepare_context(
-            message, conversation_history, memories, system_commands_info, speaker_name=speaker_name
-        )
-        config = self._generation_config(message)
-
-        events: queue.Queue = queue.Queue()
-        stop_event = threading.Event()
-        request_client = self.client
-        generation = self._begin_gemini_generation(stop_event, request_client)
-        worker = threading.Thread(
-            target=self._stream_worker,
-            args=(request_client, generation, prompt, config, events, stop_event),
-            name=f"JARVIS-GEMINI-STREAM-{generation}",
-            daemon=True,
-        )
-        worker.start()
-
-        full_response = []
-        first_chunk_received = False
-        raw_message = str(message or "").strip()
-        short_turn = len(raw_message.split()) <= 10 and len(raw_message) <= 90
-        normalized_prompt = unicodedata.normalize("NFKD", raw_message.lower())
-        normalized_prompt = "".join(ch for ch in normalized_prompt if not unicodedata.combining(ch))
-        normalized_prompt = re.sub(r"[^a-z0-9 ?]+", " ", normalized_prompt)
-        normalized_prompt = re.sub(r"\s+", " ", normalized_prompt).strip()
-        question_like = bool(
-            raw_message.endswith("?")
-            or re.match(
-                r"^(?:como|por que|porque|qual|quais|quem|quando|onde|o que|oque|me explica|me explique|"
-                r"explique|explica|queria saber|quero saber|quero aprender|fale mais sobre|fala mais sobre|"
-                r"me fale sobre|me fala sobre|o que voce sabe|oque voce sabe|me conte sobre|conta mais sobre)\b",
-                normalized_prompt,
+        chunks = []
+        try:
+            prompt = self._prepare_context(
+                message, conversation_history, memories, system_commands_info, speaker_name=speaker_name
             )
-        )
-
-        input_source = str(source or "text").strip().lower()
-        if input_source == "text":
-            # 13.12.1: digitacao nao deve ser punida por um watchdog criado
-            # para voz. O soft timeout apenas registra lentidao; nao cancela.
-            first_timeout_ms = self.FIRST_TOKEN_TIMEOUT_MS
-            if _remote_retry:
-                first_timeout_ms = min(first_timeout_ms, 4200)
-            soft_timeout_ms = min(self.FIRST_TOKEN_SOFT_MS, max(1800, first_timeout_ms - 1000))
-        else:
-            # Mantem a politica responsiva da voz da 13.12.0.
-            if question_like:
-                first_timeout_ms = max(3800, min(self.FIRST_TOKEN_TIMEOUT_MS, 4600))
-                if _remote_retry:
-                    first_timeout_ms = min(first_timeout_ms, 3000)
-            elif short_turn:
-                first_timeout_ms = min(self.FIRST_TOKEN_TIMEOUT_MS, 2600)
-            else:
-                first_timeout_ms = min(self.FIRST_TOKEN_TIMEOUT_MS, 4200)
-            soft_timeout_ms = 0
-
-        first_deadline = request_started + first_timeout_ms / 1000.0
-        soft_deadline = request_started + soft_timeout_ms / 1000.0 if soft_timeout_ms else None
-        soft_logged = False
-        total_deadline = request_started + self.TOTAL_RESPONSE_TIMEOUT_MS / 1000.0
-        error = None
-
-        while True:
-            now = time.monotonic()
-            if (
-                not first_chunk_received
-                and soft_deadline is not None
-                and not soft_logged
-                and now >= soft_deadline
-            ):
-                soft_logged = True
-                self.logger.warning(
-                    f"Gemini ainda sem primeiro token em {soft_timeout_ms} ms; mantendo o turno aberto ate {first_timeout_ms} ms.",
-                    "CORE",
-                )
-            deadline = total_deadline if first_chunk_received else first_deadline
-            remaining = deadline - now
-            if remaining <= 0:
-                stop_event.set()
-                if first_chunk_received and full_response:
-                    self.logger.warning("Gemini excedeu a cauda máxima; usando resposta parcial já recebida.", "CORE")
-                    self._abandon_gemini_generation(generation, request_client, "cauda excedida")
+            for attempt in range(1 if _remote_retry else 2):
+                if stop.is_set():
+                    return ""
+                if not self._ensure_client():
+                    failure = ("setup", self.get_auth_error_message() or
+                               "Não foi possível iniciar o Gemini. Confira a chave em API e a instalação do JARVIS.")
                     break
-                self.logger.warning(
-                    f"Gemini sem primeiro token em {first_timeout_ms} ms; conexao sera reciclada.",
-                    "CORE",
-                )
-                # Não aplique cooldown por um simples stream preso: isso foi o que
-                # fazia TODAS as perguntas seguintes caírem no fallback local.
-                self._abandon_gemini_generation(generation, request_client, "sem primeiro token")
-                # Pergunta completa: tente UMA vez com conexão recém-criada. Isso
-                # recupera streams presos sem obrigar o usuário a repetir a pergunta.
-                if input_source != "text" and question_like and not _remote_retry and len(raw_message.split()) >= 4:
-                    self.logger.warning("Repetindo pergunta uma vez com transporte Gemini novo.", "CORE")
-                    return self.process_message_stream(
-                        message,
-                        conversation_history,
-                        memories,
-                        system_commands_info,
-                        on_chunk=on_chunk,
-                        _remote_retry=True,
-                        speaker_name=speaker_name,
-                        source=source,
-                    )
-                return self._local_degraded_response(message, source=source)
-            try:
-                kind, payload = events.get(timeout=min(0.20, max(0.01, remaining)))
-            except queue.Empty:
-                continue
+                with self._gemini_state_lock:
+                    if stop.is_set() or generation != self._gemini_active_generation:
+                        return ""
+                    self._gemini_active_client = client = self.client
+                try:
+                    config = self._generation_config(message)
+                    failure = self._read_stream(client, generation, prompt, config, stop,
+                                                deadline, first_wait, chunks, on_chunk)
+                except Exception as exc:
+                    failure = self._remote_failure(exc)
+                if stop.is_set() or not failure:
+                    break
+                if failure[0] != "transient":
+                    break
+                # Isolate any late chunks and close a stalled HTTP stream before
+                # the single allowed retry. Never replay partial output.
+                with self._gemini_state_lock:
+                    if stop.is_set() or generation != self._gemini_active_generation:
+                        return ""
+                    stop.set()
+                    self._gemini_active_stop = stop = threading.Event()
+                    self._gemini_active_client = None
+                    if self.client is client:
+                        self.client = None
+                        self.vision_enabled = False
+                self._close_gemini_client_async(client)
+                if chunks or attempt or _remote_retry or time.monotonic() + 0.5 >= deadline:
+                    break
+                if stop.wait(0.25):
+                    return ""
 
-            if kind == "chunk":
-                text = str(payload or "")
-                if not text:
-                    continue
-                if not first_chunk_received:
-                    first_chunk_received = True
-                    self.last_first_chunk_ms = int(round((time.monotonic() - request_started) * 1000))
-                    self.logger.system(
-                        f"Primeiro trecho recebido do Gemini em {self.last_first_chunk_ms} ms.", "CORE"
-                    )
-                full_response.append(text)
-                if callable(on_chunk):
-                    try:
-                        on_chunk(text)
-                    except Exception as callback_error:
-                        self.logger.error(callback_error, "Erro no callback de streaming", "CORE")
-            elif kind == "done":
-                break
-            elif kind == "error":
-                error = payload
-                break
-
-        if error is not None:
-            error_text = str(error or "")
-            # Log útil para diagnóstico, sem transformar a exceção em fala do JARVIS.
-            self.last_remote_error = f"{type(error).__name__}: {error_text[:240]}"
-            self.last_remote_error_at = datetime.now().isoformat(timespec="seconds")
-            self.logger.error(error, f"Falha Gemini ({type(error).__name__}): {error_text[:240]}", "CORE")
-            self._abandon_gemini_generation(generation, request_client, "erro de transporte")
-            transient_busy = bool(
-                re.search(r"(?:\b503\b|UNAVAILABLE|high demand|temporar(?:y|ily)|overloaded)", error_text, re.I)
-            )
-            if transient_busy and not _remote_retry and not full_response:
-                # Picos 503 do Gemini são transitórios. Uma única nova conexão
-                # evita obrigar o usuário a repetir a pergunta sem criar loop.
-                self.logger.warning("Gemini temporariamente ocupado; tentando novamente uma vez.", "CORE")
-                time.sleep(0.45)
-                return self.process_message_stream(
-                    message, conversation_history, memories, system_commands_info,
-                    on_chunk=on_chunk, _remote_retry=True, speaker_name=speaker_name, source=source,
-                )
-            # Cooldown curto apenas para falha explícita; uma chamada seguinte
-            # ainda pode usar o cliente renovado quase imediatamente.
-            self._gemini_disabled_until = time.monotonic() + min(self.GEMINI_COOLDOWN_S, 1.2)
-            if full_response:
-                response_text = "".join(full_response).strip()
-            else:
-                return self._local_degraded_response(message, source=source)
-        else:
+            with self._gemini_state_lock:
+                if stop.is_set() or generation != self._gemini_active_generation:
+                    return ""
+                self.last_total_response_ms = round((time.monotonic() - started) * 1000)
+                now = datetime.now().isoformat(timespec="seconds")
+                if failure:
+                    code, hint = failure
+                    self.last_remote_error_at = now
+                    self.last_remote_error = code
+                    if code == "auth":
+                        self.auth_error_message = hint
+                    elif code == "quota":
+                        self._gemini_disabled_until = time.monotonic() + self.GEMINI_COOLDOWN_S
+                    self.logger.warning(f"Resposta Gemini interrompida ({code})", "CORE")
+                    prefix = self._clean_response("".join(chunks)) + "\n\nResposta incompleta. " if chunks else ""
+                    return ChatFailure(prefix + hint)
+                cleaned = self._clean_response("".join(chunks))
+                self.last_remote_success_at = now
+                self.last_remote_error = ""
+                if use_cache:
+                    self._cache_put(message, cleaned, speaker_name)
+                self.logger.system(f"Resposta concluída em {self.last_total_response_ms} ms", "CORE")
+                return cleaned
+        finally:
             self._finish_gemini_generation(generation)
-            response_text = "".join(full_response).strip()
-
-        if not response_text:
-            return self._local_degraded_response(message, source=source)
-
-        cleaned = self._clean_response(response_text)
-        self.last_total_response_ms = int(round((time.monotonic() - request_started) * 1000))
-        self.last_remote_success_at = datetime.now().isoformat(timespec="seconds")
-        self.last_remote_error = ""
-        self.logger.system(
-            f"Resposta concluída: {len(cleaned)} caracteres em {self.last_total_response_ms} ms", "CORE"
-        )
-        self._cache_put(message, cleaned, speaker_name=speaker_name)
-        self._save_to_memory(message, cleaned)
-        return cleaned
 
     # =========================================================
     # LIMPEZA DE RESPOSTA

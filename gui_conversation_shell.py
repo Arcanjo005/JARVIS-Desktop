@@ -74,6 +74,8 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         self._pre_action_ack_until = 0.0
         self._pre_action_ack_text = ""
         self._jarvis_detail_mode = False
+        self._jarvis_fast_mode = False
+        self._history_collapsed = False
         super().__init__(*args, **kwargs)
         self._install_fast_chat_path()
         self._diag("boot", "shell cinematico carregado")
@@ -107,6 +109,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
                 retry_key = _fold_text(text)
                 if retry_key not in {"tenta de novo", "tenta novamente", "tenta outra vez", "repete", "repete a pergunta"}:
                     self._last_user_request = text.strip()
+                    self._last_failed_request = ""
             elif is_jarvis:
                 key = _fold_text(text)
                 if any(marker in key for marker in (
@@ -162,8 +165,11 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         try:
             self.reference_search_entry = ctk.CTkEntry(self.side_panel, placeholder_text="⌕  Buscar conversas...", height=40, corner_radius=11, fg_color="#061522", border_color="#173d55", text_color="#d9edf8", placeholder_text_color="#7f9bad")
             self.reference_search_entry.pack(fill="x", padx=17, pady=(0, 10), after=self._new_chat_button)
-            self.reference_search_entry.bind("<Button-1>", lambda event=None: self.root.after(1, lambda: self._open_conversation_search_popover(self.reference_search_entry)), add="+")
-            self.reference_search_entry.bind("<Return>", lambda event=None: self._open_conversation_search_popover(self.reference_search_entry), add="+")
+            self.reference_search_entry.bind(
+                "<KeyRelease>", lambda _: self._later("filter-history", 160, self._refresh_conversation_list), add="+"
+            )
+            self.reference_search_entry.bind("<Return>", self._open_first_match, add="+")
+            self.reference_search_entry.bind("<Escape>", self._clear_filter, add="+")
         except Exception:
             self.reference_search_entry = None
 
@@ -201,7 +207,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
             self._center.grid_rowconfigure(3, weight=1, minsize=74)
             self._hero.configure(height=520, bg="#020810")
             self._caption.configure(fg_color="#04101a", text_color="#ffe45f", corner_radius=9, height=34, font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"))
-            chat_panel = self.chat_scroll.master
+            chat_panel = self._reference_chat_panel
             chat_panel.configure(fg_color="transparent", border_width=0, corner_radius=0)
             self.chat_scroll.configure(fg_color="transparent", corner_radius=0)
         except Exception:
@@ -226,10 +232,89 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
 
         self._install_reference_switches()
         self._sidebar_history_button = self.history_button
-        self._compact_history_button = self._button(self._center, "◈", self._toggle_history, 48)
-        self._compact_history_button.configure(height=48, corner_radius=24)
+        self._build_chat_header()
         self._place_history()
         self.root.bind("<F1>", lambda event=None: self._show_functions(), add="+")
+
+    def _build_chat_header(self):
+        panel = self._reference_chat_panel
+        self._chat_header = bar = ctk.CTkFrame(panel, fg_color="transparent", height=38)
+        bar.pack(fill="x", before=panel.pack_slaves()[0], padx=14, pady=(8, 1))
+        bar.grid_columnconfigure(1, weight=1)
+        self._compact_history_button = self._button(bar, "Histórico", self._toggle_history, 78)
+        self._compact_history_button.configure(height=31, corner_radius=9)
+        slot = ctk.CTkFrame(bar, fg_color="transparent", height=34, width=1)
+        slot.grid(row=0, column=1, sticky="ew")
+        self.current_conversation_label = ctk.CTkLabel(
+            slot, text="Nova conversa", text_color="#d5ebfa", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+        )
+        self.current_conversation_label.place(relwidth=1, relheight=1)
+        self.status_dot = ctk.CTkLabel(bar, text="●", width=16, text_color="#39cf98")
+        self.status_dot.grid(row=0, column=2)
+        self.status_label = ctk.CTkLabel(bar, text="Pronto", text_color="#39cf98",
+                                         font=ctk.CTkFont(size=11, weight="bold"))
+        self.status_label.grid(row=0, column=3, padx=(3, 4))
+        self.stop_response_button = self._button(bar, "Parar", self._stop_response, 64)
+        self.stop_response_button.configure(height=30, text_color="#ffcbcb", fg_color="#331c2b",
+                                            hover_color="#562439", border_color="#72334a")
+        self.root.bind("<Escape>", self._stop_response, add="+")
+
+    def _stop_response(self, event=None):
+        if not self.is_processing or getattr(self, "quick_panel_is_open", False):
+            return
+        self._invalidate_active_work()
+        self.is_processing = False
+        self._voice_command_active = False
+        self._speech_delivery = self._text_speech_token = None
+        self._clear_stream_chunk_queue()
+        self._discard_streaming_visual()
+        self._stop_secondary_speech()
+        for target, method, args in (
+            (self.core, "cancel_active_response", ("interrompido pelo usuário",)),
+            (self.goal_executor, "cancel", ()),
+            (self.voice_engine, "stop_speaking", ()),
+            (self.voice_engine, "set_assistant_busy", (False,)),
+        ):
+            callback = getattr(target, method, None)
+            if callable(callback):
+                try:
+                    callback(*args)
+                except Exception as exc:
+                    self.logger.warning(f"Erro ao interromper {method}: {type(exc).__name__}", "CHAT")
+        self._update_status("ONLINE", "#39cf98")
+        self._set_voice_overlay_speaking(False)
+        self._set_voice_overlay_text("Resposta interrompida.")
+        self.text_input.focus_set()
+        return "break"
+
+    def _begin_work_generation(self):
+        token = super()._begin_work_generation()
+        if threading.get_ident() == self._main_thread_id and hasattr(self, "stop_response_button"):
+            self.stop_response_button.grid(row=0, column=4, padx=(8, 0))
+        return token
+
+    def _update_status(self, text, color=None):
+        super()._update_status(text, color)
+        if threading.get_ident() != self._main_thread_id or not hasattr(self, "stop_response_button"):
+            return
+        if not self.is_processing:
+            self.stop_response_button.grid_remove()
+        if str(text).upper() == "ONLINE":
+            self.status_label.configure(text="Pronto")
+
+    def _clear_filter(self, event=None):
+        self.reference_search_entry.delete(0, "end")
+        self._refresh_conversation_list()
+        self.text_input.focus_set()
+        return "break"
+
+    def _open_first_match(self, event=None):
+        self._refresh_conversation_list()
+        first = getattr(self, "_first_history_match", None)
+        if first and self.reference_search_entry.get().strip():
+            self._switch_conversation(first)
+        return "break"
 
     def _copy_full_diagnostic(self):
         """Copy conversation plus runtime evidence needed to reproduce failures."""
@@ -382,12 +467,12 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         for column in range(5):
             try: bar.grid_columnconfigure(column, weight=0, minsize=0)
             except Exception: pass
-        if logical_w >= 850:
+        if logical_w >= 660:
             bar.configure(height=46)
             for idx, sw in enumerate(switches):
                 sw.configure(font=ctk.CTkFont(size=11)); sw.grid(row=0, column=idx, padx=(14 if idx == 0 else 8, 8), pady=8, sticky="w")
             bar.grid_columnconfigure(4, weight=1)
-            if label is not None: label.grid(row=0, column=4, padx=(8, 14), sticky="e")
+            if label is not None and logical_w >= 830: label.grid(row=0, column=4, padx=(8, 14), sticky="e")
             return
         bar.configure(height=78); bar.grid_columnconfigure(0, weight=1); bar.grid_columnconfigure(1, weight=1)
         compact_font = ctk.CTkFont(size=10 if logical_w < 560 else 11)
@@ -395,17 +480,18 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
             sw.configure(font=compact_font); sw.grid(row=row, column=column, padx=(10,6), pady=(5,3), sticky="w")
 
     def _toggle_reference_fast(self):
-        enabled = bool(self._reference_fast_var.get())
-        if enabled:
-            self._reference_detail_var.set(False); self._jarvis_detail_mode = False
-        try: setattr(self.core, "jarvis_detail_mode", bool(self._jarvis_detail_mode))
-        except Exception: pass
+        if self._reference_fast_var.get():
+            self._reference_detail_var.set(False)
+        self._sync_response_mode()
 
     def _toggle_reference_detail(self):
-        enabled = bool(self._reference_detail_var.get()); self._jarvis_detail_mode = enabled
-        if enabled: self._reference_fast_var.set(False)
-        try: setattr(self.core, "jarvis_detail_mode", bool(self._jarvis_detail_mode))
-        except Exception: pass
+        if self._reference_detail_var.get():
+            self._reference_fast_var.set(False)
+        self._sync_response_mode()
+
+    def _sync_response_mode(self):
+        self._jarvis_fast_mode = self.core.jarvis_fast_mode = bool(self._reference_fast_var.get())
+        self._jarvis_detail_mode = self.core.jarvis_detail_mode = bool(self._reference_detail_var.get())
 
     def _relayout(self):
         scale = self._center._get_widget_scaling()
@@ -416,7 +502,7 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
             self._wide_layout = wide
             self._drawer_open = False
             self._place_history()
-        self._layout_reference_switches(logical_w)
+        self._layout_reference_switches(logical_w - (308 if wide and not self._history_collapsed else 24))
         self._position_reference_update()
 
         hide_hero = logical_h < 560
@@ -446,17 +532,32 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         self._resize_composer()
         self._position_reference_update()
 
+    def _toggle_history(self):
+        if self._wide_layout:
+            self._history_collapsed = not self._history_collapsed
+        else:
+            self._drawer_open = not self._drawer_open
+        self._place_history()
+        self._later("history-layout", 30, self._relayout)
+
     def _place_history(self):
-        self.side_panel.grid_remove(); self.side_panel.place_forget()
-        if hasattr(self, "_compact_history_button"):
-            if self._wide_layout or self._drawer_open:
-                self._compact_history_button.place_forget(); self.history_button = self._sidebar_history_button
-            else:
-                self._compact_history_button.place(relx=0.025, rely=0.025, anchor="nw"); self.history_button = self._compact_history_button
-        if self._wide_layout: self.side_panel.grid(row=0, column=0, sticky="nsew", padx=(0,1))
-        elif self._drawer_open: self.side_panel.place(x=0, y=0, relheight=1); self.side_panel.lift()
-        try: self.history_button.configure(text="×" if self._drawer_open else "◈")
-        except Exception: pass
+        self.side_panel.grid_remove()
+        self.side_panel.place_forget()
+        pinned = self._wide_layout and not self._history_collapsed
+        if pinned:
+            self.side_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
+        elif self._drawer_open:
+            self.side_panel.place(x=0, y=0, relheight=1)
+            self.side_panel.lift()
+        if not hasattr(self, "_compact_history_button"):
+            return
+        if pinned or self._drawer_open:
+            self._compact_history_button.grid_remove()
+            self.history_button = self._sidebar_history_button
+            self.history_button.configure(text="×" if self._drawer_open else "☰")
+        else:
+            self.history_button = self._compact_history_button
+            self.history_button.grid(row=0, column=0, padx=(0, 10))
 
     def _resize_scene(self):
         w,h=self._hero.winfo_width(),self._hero.winfo_height()
@@ -476,18 +577,27 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         except Exception:pass
 
     def _start_deferred_runtime(self):
-        starter=getattr(self,"_v123_start_worker",None);core_target=getattr(getattr(self,"core",None),"prewarm",None);desktop_target=getattr(self,"_setup_desktop_integration",None)
-        def run_worker(name,target):
-            if not callable(target):return
-            if callable(starter):starter(name,target)
-            else:threading.Thread(target=target,name=name,daemon=True).start()
-        def warm_short_tts():
-            try:self._get_antonio_tts().prefetch("Certo, pesquisando.")
-            except Exception:pass
-        try:
-            self.root.after(180,lambda:run_worker("JARVIS-BOOT-DESKTOP-SAFE",desktop_target));self.root.after(650,lambda:run_worker("JARVIS-BOOT-AI-SAFE",core_target));self.root.after(1800,lambda:run_worker("JARVIS-TTS-PREFETCH",warm_short_tts))
-        except Exception:
-            run_worker("JARVIS-BOOT-DESKTOP-SAFE",desktop_target);run_worker("JARVIS-BOOT-AI-SAFE",core_target)
+        # Keep audio capture and the Qt overlay on demand. Boot the independent
+        # services in stages so device discovery never runs on the Tk thread.
+        starter = getattr(self, "_v123_start_worker", None)
+
+        def launch(name, target):
+            if self._ui_disposed or not callable(target):
+                return
+            if callable(starter):
+                starter(name, target)
+            else:
+                threading.Thread(target=target, name=name, daemon=True).start()
+
+        for delay, name, target in (
+            (180, "JARVIS-BOOT-DESKTOP-SAFE", self._setup_desktop_integration),
+            (650, "JARVIS-BOOT-AI-SAFE", getattr(self.core, "prewarm", None)),
+            (1200, "JARVIS-BOOT-LEARNING", self._setup_learning_runtime),
+            (2100, "JARVIS-BOOT-ADVANCED", self._setup_advanced_modules),
+            (3600, "JARVIS-TTS-PREFETCH", lambda: self._get_antonio_tts().prefetch("Certo, pesquisando.")),
+            (6100, "JARVIS-BOOT-APPINDEX", getattr(self.actions, "rebuild_app_index", None)),
+        ):
+            self.root.after(delay, launch, name, target)
 
     @staticmethod
     def _fast_standalone_question(message:str)->bool:
@@ -505,6 +615,8 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         key = _fold_text(message)
         hour = datetime.now().hour
         greeting = "Bom dia" if 5 <= hour < 12 else "Boa tarde" if 12 <= hour < 18 else "Boa noite"
+        if re.fullmatch(r"(bom dia|boa tarde|boa noite)( jarvis)?", key):
+            return f"{key.removesuffix(' jarvis').capitalize()}! Como posso ajudar?"
         if key in {"oi", "ola", "opa", "eai", "e ai", "oi jarvis", "ola jarvis", "opa jarvis", "eai jarvis", "e ai jarvis"}:
             return f"{greeting}, senhor. Em que posso ser útil?"
         if key in {"pode me ajudar", "pode me ajudar por favor", "me ajuda", "me ajuda por favor", "consegue me ajudar"}:
@@ -529,7 +641,9 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
                     except Exception:pass
                 return local
 
-            if str(source or "text").lower()=="text" and not bool(getattr(self,"_jarvis_detail_mode",False)) and self._fast_standalone_question(raw_message):
+            if (str(source or "text").lower() == "text" and self._jarvis_fast_mode
+                    and self._fast_standalone_question(raw_message)
+                    and not re.search(r"\b(meu|minha|meus|minhas|nosso|nossa|eu)\b", retry_key)):
                 conversation_history=list(conversation_history or [])[-2:];memories=[];system_commands_info=""
 
             now=datetime.now().astimezone()
@@ -690,14 +804,32 @@ class JarvisGUI(VoiceLifecycle136Mixin, ResponsiveJarvisGUI):
         x=right-margin-visible_radius-orb_cx;y=bottom-margin-visible_radius-orb_cy
         return max(left-orb_cx+visible_radius,x),max(top-orb_cy+visible_radius,y)
 
-    def _create_chat_bubble(self,sender,message,is_user=False,is_jarvis=False,is_system=False,timestamp=None,suppress_autoscroll=False):
-        row=ctk.CTkFrame(self.chat_scroll,fg_color="transparent");row.pack(fill="x",padx=6,pady=4)
-        bubble=ctk.CTkFrame(row,fg_color="#0a1d2c" if is_user else "#061522",corner_radius=11,border_width=1,border_color="#1d5878" if is_user else "#12354a");bubble.pack(fill="x",padx=(34,2) if is_user else (2,22))
-        meta=ctk.CTkFrame(bubble,fg_color="transparent");meta.pack(fill="x",padx=12,pady=(6,0))
-        ctk.CTkLabel(meta,text=("VOCÊ" if is_user else PUBLIC_NAME if is_jarvis else str(sender)),height=18,text_color=self.UI_ACCENT,font=ctk.CTkFont(size=10,weight="bold")).pack(side="left")
-        ctk.CTkLabel(meta,text=self._format_message_time(timestamp),height=18,text_color=self.UI_MUTED,font=ctk.CTkFont(size=9)).pack(side="right")
-        text=MessageText(bubble,str(message or ""),fg_color="transparent",border_width=0,text_color="#adbecb" if is_system else self.UI_TEXT,font=ctk.CTkFont(family="Segoe UI",size=14));text.pack(fill="x",expand=True,padx=8,pady=(0,5));self._bind_chat_mousewheel_tree(row);text.bind("<Control-c>",lambda event=None:self._copy_text_selection(text))
-        if not suppress_autoscroll and not self._restoring_history:self._schedule_chat_scroll(force=is_user,delay=100)
+    def _create_chat_bubble(self, sender, message, is_user=False, is_jarvis=False, is_system=False,
+                            timestamp=None, suppress_autoscroll=False):
+        row = ctk.CTkFrame(self.chat_scroll, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=5)
+        bubble = ctk.CTkFrame(row, fg_color="#0b2841" if is_user else "#091925", corner_radius=14,
+                              border_width=1, border_color="#20567c" if is_user else "#133347")
+        bubble.pack(fill="x", padx=(46, 1) if is_user else (1, 46))
+        meta = ctk.CTkFrame(bubble, fg_color="transparent")
+        meta.pack(fill="x", padx=14, pady=(7, 0))
+        role = "Você" if is_user else PUBLIC_NAME if is_jarvis else str(sender)
+        ctk.CTkLabel(meta, text=role, height=20, text_color="#b7d9fa" if is_user else "#65d9ea",
+                     font=ctk.CTkFont(size=12, weight="bold")).pack(side="left")
+        ctk.CTkLabel(meta, text=self._format_message_time(timestamp), height=20,
+                     text_color="#90aabe", font=ctk.CTkFont(size=11)).pack(side="left", padx=10)
+        text = MessageText(bubble, str(message or ""), fg_color="transparent", border_width=0,
+                           text_color="#b4c7d4" if is_system else "#e2eff9",
+                           font=ctk.CTkFont(family="Segoe UI", size=15))
+        text.pack(fill="x", expand=True, padx=10, pady=(0, 6))
+        ctk.CTkButton(meta, text="Copiar", height=23, width=55, corner_radius=7,
+                      text_color="#a5c0d7", fg_color="transparent", hover_color="#173950",
+                      font=ctk.CTkFont(size=11),
+                      command=lambda: self._copy_to_clipboard(text.get("1.0", "end-1c"))).pack(side="right")
+        self._bind_chat_mousewheel_tree(row)
+        text.bind("<Control-c>", lambda event=None: self._copy_text_selection(text))
+        if not suppress_autoscroll and not self._restoring_history:
+            self._schedule_chat_scroll(force=is_user, delay=100)
         return text
 
 

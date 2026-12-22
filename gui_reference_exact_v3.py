@@ -48,9 +48,9 @@ class MessageText(ctk.CTkTextbox):
             self._request_measure()
 
     def _request_measure(self):
-        if self._measure_job is not None:
-            self.after_cancel(self._measure_job)
-        self._measure_job = self.after(80, self._measure)
+        # Throttle rather than debounce. A sustained stream must grow in place.
+        if self._measure_job is None:
+            self._measure_job = self.after(65, self._measure)
 
     def _measure(self):
         self._measure_job = None
@@ -188,6 +188,9 @@ class JarvisGUI(BaseJarvisGUI):
         self._build_agent_hud(hud_host)
         chat_panel = ctk.CTkFrame(self._center, corner_radius=16, fg_color="#06131f",
                                  border_width=1, border_color=self.UI_BORDER)
+        # CTkScrollableFrame.master is its *internal* canvas. Re-gridding
+        # that canvas collapses the viewport even when winfo_viewable is true.
+        self._reference_chat_panel = chat_panel
         chat_panel.grid(row=3, column=0, sticky="nsew", pady=4)
         self.chat_scroll = ctk.CTkScrollableFrame(chat_panel, width=1, height=1, fg_color="#06131f",
                                                 corner_radius=12, scrollbar_button_color="#20445a")

@@ -449,7 +449,7 @@ class JarvisGUI:
         install_exception_hooks(self.project_dir)
 
         self.web_search = WebSearch(logger)
-        self.plugin_manager = PluginManager(logger)
+        self.plugin_manager = PluginManager(logger, Path(self.project_dir) / "plugins")
 
         # =====================================================
         # MEMÓRIA PERSISTENTE
@@ -3719,7 +3719,19 @@ class JarvisGUI:
         try:
             for child in self.conversation_list_frame.winfo_children():
                 child.destroy()
-            conversations = self.memory_store.list_conversations(limit=28)
+            entry = getattr(self, "reference_search_entry", None)
+            query = entry.get().strip() if entry is not None else ""
+            self._first_history_match = None
+            conversations = self.memory_store.list_conversations(limit=250 if query else 28)
+            if query:
+                matches = {int(row["id"]): row for row in conversations
+                           if query.casefold() in (row.get("title") or "").casefold()}
+                for hit in self.memory_store.search_messages(query, limit=60):
+                    cid = int(hit["conversation_id"])
+                    matches.setdefault(cid, {"id": cid, "title": hit["conversation_title"]})
+                conversations = list(matches.values())[:28]
+                if conversations:
+                    self._first_history_match = int(conversations[0]["id"])
             try:
                 current_title = self.memory_store.get_conversation_title(self.active_conversation_id)
                 if self.current_conversation_label:
@@ -3728,7 +3740,7 @@ class JarvisGUI:
                 pass
             if not conversations:
                 ctk.CTkLabel(
-                    self.conversation_list_frame, text="Nenhuma conversa",
+                    self.conversation_list_frame, text="Sem resultados" if query else "Nenhuma conversa",
                     font=ctk.CTkFont(family="Tahoma", size=9), text_color="#8F97A3"
                 ).pack(anchor="w", padx=8, pady=8)
                 return
@@ -3745,7 +3757,7 @@ class JarvisGUI:
                 button = ctk.CTkButton(
                     row, text=title, height=34, anchor="w", corner_radius=8,
                     fg_color="transparent", hover_color=self.UI_SURFACE_3, text_color="#DCE7F2",
-                    font=ctk.CTkFont(family="Tahoma", size=10, weight="normal"),
+                    font=ctk.CTkFont(family="Segoe UI", size=13, weight="normal"),
                     command=lambda cid=conversation_id: self._switch_conversation(cid)
                 )
                 button.pack(side="left", fill="x", expand=True, padx=(2, 0), pady=1)
@@ -4510,6 +4522,7 @@ class JarvisGUI:
                 return
 
             self.active_conversation_id = int(conversation_id)
+            self._last_failed_request = self._last_user_request = ""
             self.chat_history = []
             self.streaming_label = None
             self.streaming_buffer = ""
@@ -6269,6 +6282,10 @@ class JarvisGUI:
             self._cancel_stream_render_job()
             self._clear_chat_widgets()
 
+            self._last_failed_request = self._last_user_request = ""
+            entry = getattr(self, "reference_search_entry", None)
+            if entry is not None:
+                entry.delete(0, "end")
             self._show_welcome_message()
             self._refresh_conversation_list()
 
@@ -6291,7 +6308,10 @@ class JarvisGUI:
     def _stop_secondary_speech(self):
         engine = getattr(self, "_antonio_tts", None)
         if engine is not None:
-            engine.stop(clear_queue=True)
+            try:
+                engine.stop(clear_queue=True)
+            except Exception as exc:
+                self.logger.warning(f"Falha ao interromper voz: {type(exc).__name__}", "VOICE")
 
     def send_message(self, event=None):
         """Envia mensagem digitada.
@@ -6322,7 +6342,7 @@ class JarvisGUI:
             pass
         self._clear_stream_chunk_queue()
 
-        if self.is_processing:
+        if self.is_processing or self.streaming_label is not None:
             self._invalidate_active_work()
             self.is_processing = False
             try:
@@ -6464,6 +6484,19 @@ class JarvisGUI:
         command = " ".join(str(command or "").split()).strip()
         outcome = {"handled": True, "success": True, "verified": True, "message": ""}
         self._set_source_badge("LOCAL")
+
+        if command.startswith("v8:release_media:"):
+            command = "v8:media:" + command.split(":", 2)[2]
+        if command == "v8:clarify_folder_name":
+            msg = "Qual nome você quer dar à pasta? Diga, por exemplo, ‘crie uma pasta chamada Projetos’."
+            self.add_message(PUBLIC_NAME, msg, is_jarvis=True)
+            outcome.update(message=msg, success=False, verified=False)
+            return outcome
+        if re.fullmatch(r"v8:monitor_focus:[1-9][0-9]*", command):
+            msg = f"Monitor {command.rsplit(':', 1)[1]} selecionado para os próximos comandos."
+            self.add_message(PUBLIC_NAME, msg, is_jarvis=True)
+            outcome.update(message=msg)
+            return outcome
 
         if command.startswith("v8:mode:"):
             mode_key = command.split(":", 2)[2].strip().lower()
@@ -7727,11 +7760,16 @@ class JarvisGUI:
         work_token = self._begin_work_generation()
         self.is_processing = True
         try:
-            watchdog_ms = 12000 if str(source or "text").lower() == "text" else 8500
+            # Include dispatch and setup time in addition to the core deadline.
+            watchdog_ms = (int(getattr(self.core, "TOTAL_RESPONSE_TIMEOUT_MS", 45000)) + 12000
+                           if source == "text" else 18000)
             self.root.after(watchdog_ms, lambda token=work_token: self._processing_watchdog(token))
         except Exception:
             pass
-        trace = self.performance_tracer.start(source=source) if self.performance_tracer else None
+        try:
+            trace = self.performance_tracer.start(source=source) if self.performance_tracer else None
+        except Exception:
+            trace = None
 
         def cancelled() -> bool:
             return not self._work_is_current(work_token)
@@ -7739,15 +7777,13 @@ class JarvisGUI:
         def process_in_thread():
             self._work_thread_context.token = work_token
             # Identidade de sessão é explícita e não depende de reconhecimento de voz.
-            speaker_name = self._current_speaker_name(wait_ms=0)
+            speaker_name = ""
             experience_id = None
             experience_finished = False
             experience_started = time.perf_counter()
             trace_intent = ""
             trace_kind = ""
             trace_success = None
-            if trace is not None:
-                trace.lap("thread_queue")
 
             def finish_experience(success, verified, error_reason=""):
                 nonlocal experience_finished
@@ -7769,6 +7805,10 @@ class JarvisGUI:
                 if cancelled():
                     return
 
+                speaker_name = self._current_speaker_name(wait_ms=0)
+                if trace is not None:
+                    trace.lap("thread_queue")
+
                 # Confirmação é um estado de diálogo de prioridade máxima. Ela
                 # precisa ser resolvida ANTES do Router; caso contrário "sim"
                 # pode virar conversa local e a ação pendente nunca executa.
@@ -7785,6 +7825,12 @@ class JarvisGUI:
                         )
                     except Exception:
                         pass
+
+                # The task inside a reminder is data, even if it mentions an
+                # app, a media command or a second verb. Never execute it now.
+                if self._handle_desktop_shortcut(message):
+                    trace_kind, trace_intent, trace_success = "local", "DESKTOP", True
+                    return
 
                 route_started = time.perf_counter()
                 v8 = route_v8(message) if route_v8 else None
@@ -7854,6 +7900,23 @@ class JarvisGUI:
                     return
 
                 if v8 is not None and getattr(v8, "kind", "") == "conversation":
+                    if trace_intent == "CONVERSATION":
+                        plugin_result = self.plugin_manager.try_handle(
+                            message, {"actions": self.actions, "memory": self.memory_store, "gui": self}
+                        )
+                        if plugin_result is not None:
+                            self._post_work_ui_call(work_token, self.add_message, PUBLIC_NAME,
+                                                    str(plugin_result), False, True, False, False)
+                            finish_experience(True, False)
+                            trace_success = True
+                            return
+                    if self.interaction_mode == "comando":
+                        self._post_work_ui_call(work_token, self.add_message, PUBLIC_NAME,
+                                                "Não reconheci um comando local. Use F1 para ver exemplos.",
+                                                False, True, False, False)
+                        finish_experience(False, False)
+                        trace_success = False
+                        return
                     try:
                         if len(str(message).split()) >= 2:
                             v8_remember_topic(message)
@@ -7885,6 +7948,7 @@ class JarvisGUI:
                         self._queue_stream_chunk_threadsafe(work_token, chunk)
 
                     self._post_work_ui_call(work_token, self._set_source_badge, "IA")
+                    on_v8_conversation_chunk.is_current = lambda: not cancelled()
                     result = self.core.process_message_stream(
                         message, context, memories, self._get_live_context_info(), on_chunk=on_v8_conversation_chunk,
                         speaker_name=speaker_name, source=source
@@ -7896,8 +7960,8 @@ class JarvisGUI:
                     if not received_chunks and result:
                         self._queue_stream_chunk_threadsafe(work_token, result)
                     self._post_ui_event("stream_finish", work_token, result)
-                    finish_experience(True, False)
-                    trace_success = True
+                    trace_success = bool(result) and not getattr(result, "failed", False)
+                    finish_experience(trace_success, False)
                     return
                 if v8 is not None and getattr(v8, "kind", "") == "local" and getattr(v8, "commands", None):
                     steps = list(getattr(v8, "steps", None) or [])
@@ -8123,6 +8187,7 @@ class JarvisGUI:
                         self._queue_stream_chunk_threadsafe(work_token, chunk)
 
                     self._post_work_ui_call(work_token, self._set_source_badge, "IA")
+                    on_chunk.is_current = lambda: not cancelled()
                     response = self.core.process_message_stream(
                         message,
                         conversation_history,
@@ -8147,6 +8212,7 @@ class JarvisGUI:
                 if cancelled():
                     return
                 finish_experience(False, False, str(e))
+                self._post_work_ui_call(work_token, self._discard_streaming_visual)
                 self.logger.error(
                     e,
                     "Erro ao processar mensagem",
@@ -8157,7 +8223,7 @@ class JarvisGUI:
                 )
                 self._post_work_ui_call(
                     work_token, self.add_message, PUBLIC_NAME,
-                    "Tive um erro interno ao concluir esse turno. Tente novamente; o detalhe ficou registrado no diagnóstico.",
+                    "Tive um erro interno ao concluir esse turno. Tente novamente. O detalhe ficou registrado no diagnóstico.",
                     False, True, False, False
                 )
             finally:
@@ -8184,17 +8250,141 @@ class JarvisGUI:
                 # Uma thread antiga não pode liberar o estado de uma interação
                 # nova iniciada depois de um Priority Interrupt.
                 if self._work_is_current(work_token):
-                    self.is_processing = False
-                    self._post_work_ui_call(work_token, self._voice_processing_complete)
-                    self._post_work_ui_call(
-                        work_token, self._update_status, "ONLINE", Config.get_color("success")
-                    )
+                    self._post_work_ui_call(work_token, self._complete_message)
                 self._work_thread_context.token = 0
 
         threading.Thread(target=process_in_thread, daemon=True).start()
 
+    def _complete_message(self):
+        # Runs on Tk *after* stream_finish, with the same work-token check.
+        self.is_processing = False
+        self._voice_processing_complete()
+        self._update_status("ONLINE", Config.get_color("success"))
+
+    def _handle_desktop_shortcut(self, message: str) -> bool:
+        """Only exact local requests, independent of Gemini and V8."""
+        message = " ".join(str(message or "").split()).rstrip(".!")
+        message_lower = message.casefold()
+        if message_lower in {"copiar conversa", "copie a conversa", "copiar a conversa"}:
+            self._post_context_ui_call(self._copy_conversation)
+            return True
+
+        reversed_order = re.fullmatch(
+            r"(?:me lembre|lembre-me|crie um lembrete)\s+(?:de|para)\s+(.+?)\s+(?:em|daqui a)\s+(\d+)\s*(minutos?|mins?|horas?)",
+            message, flags=re.I
+        )
+        if reversed_order:
+            task, amount, unit = reversed_order.groups()
+            message = f"me lembre em {amount} {unit} de {task}"
+        reminder_match = re.match(
+            r"^(?:me lembre|lembre-me|crie um lembrete)\s+em\s+(\d+)\s*(minutos?|mins?|horas?)\s+(?:de|para)\s+(.+)$",
+            message,
+            flags=re.I
+        )
+        if reminder_match:
+            from datetime import datetime, timedelta
+            if len(reminder_match.group(1)) > 6 or not int(reminder_match.group(1)):
+                self.add_message(PUBLIC_NAME, "Informe um intervalo positivo de até seis dígitos.", is_jarvis=True)
+                return True
+            amount = int(reminder_match.group(1))
+            unit = reminder_match.group(2).lower()
+            task = reminder_match.group(3).strip()
+            delta = timedelta(hours=amount) if "hora" in unit else timedelta(minutes=amount)
+            due = datetime.now() + delta
+            rid = self.memory_store.create_reminder(task, due)
+            self.add_message(PUBLIC_NAME, f"Lembrete #{rid} salvo para {due.strftime('%d/%m às %H:%M')}: {task}", is_jarvis=True)
+            return True
+
+        if message_lower in ["meus lembretes", "listar lembretes", "liste meus lembretes"]:
+            items = self.memory_store.list_pending_reminders()
+            if not items:
+                result = "Você não tem lembretes pendentes."
+            else:
+                lines = ["Lembretes pendentes:"]
+                for item in items:
+                    lines.append(f"- #{item['id']} {item['due_at']}: {item['task']}")
+                result = "\n".join(lines)
+            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
+            return True
+
+        if message_lower in ["recarregue plugins", "recarregar plugins", "atualize plugins"]:
+            count = self.plugin_manager.reload()
+            self.add_message(PUBLIC_NAME, f"Plugins recarregados: {count}.", is_jarvis=True)
+            return True
+
+        if message_lower in ["listar plugins", "meus plugins", "plugins"]:
+            names = self.plugin_manager.list_plugins()
+            result = "Plugins: " + (", ".join(names) if names else "nenhum")
+            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
+            return True
+
+        if message_lower in ["meus habitos", "meus hábitos", "habitos aprendidos", "hábitos aprendidos", "padroes aprendidos", "padrões aprendidos"]:
+            if self.behavior_memory is None:
+                result = "A memória comportamental não está disponível nesta sessão."
+            else:
+                patterns = self.behavior_memory.top_patterns(limit=6)
+                sequences = self.behavior_memory.top_sequences(limit=4) if hasattr(self.behavior_memory, "top_sequences") else []
+                actions = self.behavior_memory.top_actions(limit=5) if hasattr(self.behavior_memory, "top_actions") else []
+                if not patterns and not sequences and not actions:
+                    result = "Ainda não observei um padrão forte o bastante. Continuo aprendendo apenas metadados locais de uso."
+                else:
+                    lines = ["Padrões que aprendi localmente:"]
+                    for item in patterns:
+                        lines.append(f"• Apps: {item['from_app']} → {item['to_app']} ({item['count']} vezes)")
+                    for item in sequences:
+                        lines.append(f"• Sequência: {item['app_a']} → {item['app_b']} → {item['app_c']} ({item['count']} vezes)")
+                    for item in actions:
+                        target = f" {item['target']}" if item.get('target') else ""
+                        ctx = f" enquanto {item['context_app']} está ativo" if item.get('context_app') else ""
+                        lines.append(f"• Ação: {item['action']}{target}{ctx} ({item['count']} vezes)")
+                    result = "\n".join(lines)
+            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
+            return True
+
+        volume_patterns = [
+            r"^(?:volume(?:\s+do\s+sistema)?\s+(?:em|para|a)\s+)(\d{1,3})%?$",
+            r"^(?:coloque|coloca|ajuste|ajusta|defina|define)\s+(?:o\s+)?volume\s+(?:em|para|a)\s+(\d{1,3})%?$",
+            r"^(?:abaixe|abaixa|baixe|baixa|diminua|diminui)\s+(?:o\s+)?volume\s+(?:para|em)\s+(\d{1,3})%?$",
+            r"^(?:aumente|aumenta|suba|sobe)\s+(?:o\s+)?volume\s+(?:para|em)\s+(\d{1,3})%?$",
+        ]
+
+        for volume_pattern in volume_patterns:
+            volume_match = re.match(volume_pattern, message_lower, flags=re.I)
+            if volume_match:
+                self._post_context_ui_call(self._update_status, "EXECUTANDO", "#8E6BFF")
+                result = self.actions.set_volume(volume_match.group(1))
+                try:
+                    actual = self.actions.get_volume_percent()
+                    if actual is not None:
+                        self._post_context_ui_call(self._set_volume_ui, actual)
+                except Exception:
+                    pass
+                self.add_message(PUBLIC_NAME, result, is_jarvis=True)
+                return True
+
+        media_exact_commands = {
+            "mute": "media_mute",
+            "mudo": "media_mute",
+            "silencie": "media_mute",
+            "tire o som": "media_mute",
+            "aumente o volume": "media_volume_up",
+            "aumenta o volume": "media_volume_up",
+            "abaixe o volume": "media_volume_down",
+            "abaixa o volume": "media_volume_down",
+            "diminua o volume": "media_volume_down",
+            "diminui o volume": "media_volume_down",
+        }
+        if message_lower in media_exact_commands:
+            result = getattr(self.actions, media_exact_commands[message_lower])()
+            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
+            return True
+
+        return False
+
     def _detect_system_command(self, message: str) -> bool:
-        """Roteia apenas comandos explicitos; perguntas normais seguem para o Gemini."""
+        """Roteia apenas comandos explicitos. Perguntas normais seguem para o Gemini."""
+        if self._handle_desktop_shortcut(message):
+            return True
         original_message = str(message or "").strip()
         message = self._normalize_local_command(original_message)
         message_lower = message.lower().strip()
@@ -9081,34 +9271,6 @@ class JarvisGUI:
         # -----------------------------------------------------
         # LEMBRETES PERSISTENTES / PLUGINS / SPOTIFY
         # -----------------------------------------------------
-        reminder_match = re.match(
-            r"^(?:me lembre|lembre-me|crie um lembrete)\s+em\s+(\d+)\s*(minutos?|mins?|horas?)\s+(?:de|para)\s+(.+)$",
-            message,
-            flags=re.I
-        )
-        if reminder_match:
-            from datetime import datetime, timedelta
-            amount = int(reminder_match.group(1))
-            unit = reminder_match.group(2).lower()
-            task = reminder_match.group(3).strip()
-            delta = timedelta(hours=amount) if "hora" in unit else timedelta(minutes=amount)
-            due = datetime.now() + delta
-            rid = self.memory_store.create_reminder(task, due)
-            self.add_message(PUBLIC_NAME, f"Lembrete #{rid} salvo para {due.strftime('%d/%m às %H:%M')}: {task}", is_jarvis=True)
-            return True
-
-        if message_lower in ["meus lembretes", "listar lembretes", "liste meus lembretes"]:
-            items = self.memory_store.list_pending_reminders()
-            if not items:
-                result = "Você não tem lembretes pendentes."
-            else:
-                lines = ["Lembretes pendentes:"]
-                for item in items:
-                    lines.append(f"- #{item['id']} {item['due_at']}: {item['task']}")
-                result = "\n".join(lines)
-            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
-            return True
-
         if message_lower in [
             "escolha uma musica", "escolhe uma musica",
             "escolha uma música", "escolhe uma música",
@@ -9122,40 +9284,6 @@ class JarvisGUI:
         if starts_with_any(spotify_prefixes):
             query = remove_prefix(spotify_prefixes).strip()
             self.add_message(PUBLIC_NAME, self.actions.play_spotify(query), is_jarvis=True)
-            return True
-
-        if message_lower in ["recarregue plugins", "recarregar plugins", "atualize plugins"]:
-            count = self.plugin_manager.reload()
-            self.add_message(PUBLIC_NAME, f"Plugins recarregados: {count}.", is_jarvis=True)
-            return True
-
-        if message_lower in ["listar plugins", "meus plugins", "plugins"]:
-            names = self.plugin_manager.list_plugins()
-            result = "Plugins: " + (", ".join(names) if names else "nenhum")
-            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
-            return True
-
-        if message_lower in ["meus habitos", "meus hábitos", "habitos aprendidos", "hábitos aprendidos", "padroes aprendidos", "padrões aprendidos"]:
-            if self.behavior_memory is None:
-                result = "A memória comportamental não está disponível nesta sessão."
-            else:
-                patterns = self.behavior_memory.top_patterns(limit=6)
-                sequences = self.behavior_memory.top_sequences(limit=4) if hasattr(self.behavior_memory, "top_sequences") else []
-                actions = self.behavior_memory.top_actions(limit=5) if hasattr(self.behavior_memory, "top_actions") else []
-                if not patterns and not sequences and not actions:
-                    result = "Ainda não observei um padrão forte o bastante. Continuo aprendendo apenas metadados locais de uso."
-                else:
-                    lines = ["Padrões que aprendi localmente:"]
-                    for item in patterns:
-                        lines.append(f"• Apps: {item['from_app']} → {item['to_app']} ({item['count']} vezes)")
-                    for item in sequences:
-                        lines.append(f"• Sequência: {item['app_a']} → {item['app_b']} → {item['app_c']} ({item['count']} vezes)")
-                    for item in actions:
-                        target = f" {item['target']}" if item.get('target') else ""
-                        ctx = f" enquanto {item['context_app']} está ativo" if item.get('context_app') else ""
-                        lines.append(f"• Ação: {item['action']}{target}{ctx} ({item['count']} vezes)")
-                    result = "\n".join(lines)
-            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
             return True
 
         # -----------------------------------------------------
@@ -9316,27 +9444,6 @@ class JarvisGUI:
         # -----------------------------------------------------
         # VOLUME - NAO CONFUNDE PERGUNTAS SOBRE AUDIO
         # -----------------------------------------------------
-        volume_patterns = [
-            r"^(?:volume(?:\s+do\s+sistema)?\s+(?:em|para|a)\s+)(\d{1,3})%?$",
-            r"^(?:coloque|coloca|ajuste|ajusta|defina|define)\s+(?:o\s+)?volume\s+(?:em|para|a)\s+(\d{1,3})%?$",
-            r"^(?:abaixe|abaixa|baixe|baixa|diminua|diminui)\s+(?:o\s+)?volume\s+(?:para|em)\s+(\d{1,3})%?$",
-            r"^(?:aumente|aumenta|suba|sobe)\s+(?:o\s+)?volume\s+(?:para|em)\s+(\d{1,3})%?$",
-        ]
-
-        for volume_pattern in volume_patterns:
-            volume_match = re.match(volume_pattern, message_lower, flags=re.I)
-            if volume_match:
-                self._post_context_ui_call(self._update_status, "EXECUTANDO", "#8E6BFF")
-                result = self.actions.set_volume(volume_match.group(1))
-                try:
-                    actual = self.actions.get_volume_percent()
-                    if actual is not None:
-                        self._post_context_ui_call(self._set_volume_ui, actual)
-                except Exception:
-                    pass
-                self.add_message(PUBLIC_NAME, result, is_jarvis=True)
-                return True
-
         # -----------------------------------------------------
         # FUNCOES LOCAIS EXPLICITAS
         # -----------------------------------------------------
@@ -9472,23 +9579,6 @@ class JarvisGUI:
             return True
         if message_lower in stop_commands:
             result = self.actions.media_stop(target_hint=target_hint)
-            self.add_message(PUBLIC_NAME, result, is_jarvis=True)
-            return True
-
-        media_exact_commands = {
-            "mute": self.actions.media_mute,
-            "mudo": self.actions.media_mute,
-            "silencie": self.actions.media_mute,
-            "tire o som": self.actions.media_mute,
-            "aumente o volume": self.actions.media_volume_up,
-            "aumenta o volume": self.actions.media_volume_up,
-            "abaixe o volume": self.actions.media_volume_down,
-            "abaixa o volume": self.actions.media_volume_down,
-            "diminua o volume": self.actions.media_volume_down,
-            "diminui o volume": self.actions.media_volume_down,
-        }
-        if message_lower in media_exact_commands:
-            result = media_exact_commands[message_lower]()
             self.add_message(PUBLIC_NAME, result, is_jarvis=True)
             return True
 
@@ -10280,6 +10370,9 @@ class JarvisGUI:
                         # Memória é auxiliar: jamais pode abortar TTS/streaming.
                         self.logger.error(e, "Erro ao persistir streaming", "MEMORY")
 
+            self._last_failed_request = (getattr(self, "_last_user_request", "")
+                                         if getattr(full_response, "failed", False) else "")
+            self._schedule_chat_scroll(delay=110)
             self._set_voice_overlay_text(
                 final_text or "Pronto."
             )
@@ -12452,7 +12545,7 @@ class JarvisGUI:
             pass
         try:
             if self.media_context:
-                media = self.media_context.refresh().to_dict()
+                media = self.media_context.cached()
                 if media.get("service"):
                     bits.append(f"media_service={media.get('service')}")
                 if media.get("item"):

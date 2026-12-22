@@ -111,6 +111,8 @@ def _patch_router() -> None:
             return original(text)
 
         # Conversa curta deve ser instantânea e local, não depender do Gemini.
+        if re.fullmatch(r"(?:bom dia|boa tarde|boa noite)(?: jarvis)?", key):
+            return route_cls("conversation", [], intent="CONVERSATION")
         if key in {"eai", "eae", "eaee", "e ai", "oi jarvis", "fala jarvis"}:
             return local("v8:social_chat", "SOCIAL_CHAT")
 
@@ -277,6 +279,10 @@ def _patch_core() -> None:
         return
     cls = getattr(mod, "JarvisCore", None)
     if cls is None:
+        return
+
+    if getattr(cls, "MANAGES_STREAM_RETRIES", False):
+        _PATCHED.add("core")
         return
 
     # Typed questions in the field occasionally hit a stuck Gemini stream. The
