@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 _MAIN_MUTEX_HANDLE = None
-_MAIN_MUTEX_NAME = r"Local\JARVISDesktop.MainInstance"
+_MAIN_MUTEX_NAME = r"Local\JARVISNova.MainInstance"
 _OVERLAY_CHILD_SWITCH = "--voice-overlay-child"
 _CONFIGURE_API_SWITCH = "--configure-api"
 _ENSURE_API_SWITCH = "--ensure-api"
@@ -33,7 +33,7 @@ def _app_dir() -> Path:
 def _diagnostic_log_path() -> Path:
     try:
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        folder = local / "JARVIS" / "logs"
+        folder = local / "JARVISNova" / "logs"
     except Exception:
         folder = _app_dir() / "logs"
     folder.mkdir(parents=True, exist_ok=True)
@@ -183,6 +183,8 @@ def _run_runtime_selftest(base: Path) -> None:
     probe("voice_engine", lambda: __import__("voice_engine"))
     probe("desktop_integration", lambda: __import__("desktop_integration"))
     probe("overlay", lambda: __import__("voice_overlay_qt"))
+    probe("nova_ui", lambda: __import__("nova_ui"))
+    probe("nova_provider", lambda: __import__("nova_provider"))
     probe("send2trash", lambda: __import__("send2trash"))
 
     expected_hot = str(os.environ.get("JARVIS_EXPECT_HOT_VERSION") or "").strip()
@@ -190,7 +192,7 @@ def _run_runtime_selftest(base: Path) -> None:
         activation_box = {"value": None}
 
         def activate_hot_for_probe():
-            activation = _activate_runtime(base, track_boot=False)
+            activation = None
             activation_box["value"] = activation
             if activation is None or str(getattr(activation, "version", "")) != expected_hot:
                 raise RuntimeError(f"hot runtime esperado {expected_hot} não foi ativado")
@@ -369,7 +371,7 @@ def _bootstrap_configuration(base: Path) -> None:
         bootstrap_secrets_to_env()
         raise SystemExit(0)
 
-    if (not key) and (ensure_only or not skip_first_run):
+    if (not key) and (ensure_only or (not skip_first_run and "--classic" in sys.argv)):
         try:
             from first_run_setup import show_api_key_dialog
             show_api_key_dialog(first_run=not ensure_only)
@@ -398,7 +400,8 @@ def main() -> None:
 
     if _OVERLAY_CHILD_SWITCH in sys.argv:
         _set_phase("overlay-child-activate-runtime")
-        _activate_runtime(base, track_boot=False)
+        # Legacy hot overlays are disabled for Nova.
+        pass
         _set_phase("overlay-child-run")
         _run_overlay_child(base)
         return
@@ -412,13 +415,15 @@ def main() -> None:
     helper_mode = _CONFIGURE_API_SWITCH in sys.argv or _ENSURE_API_SWITCH in sys.argv
     if helper_mode:
         _set_phase("helper-activate-runtime")
-        _activate_runtime(base, track_boot=False)
+        # Legacy hot overlays are disabled for Nova.
+        pass
     else:
         _set_phase("single-instance")
         if not _acquire_main_instance():
             return
         _set_phase("activate-runtime")
-        _activate_runtime(base, track_boot=True)
+        # Nova preview does not load legacy hot updates.
+        pass
 
     try:
         _set_phase("bootstrap-configuration")
@@ -459,7 +464,8 @@ def main() -> None:
         actions = SystemActions(logger)
 
         _set_phase("create-core")
-        core = JarvisCore(logger)
+        from nova_provider import create_core
+        core = create_core(logger)
 
         _set_phase("create-gui")
         app = JarvisGUI(logger, actions, core)
@@ -469,7 +475,8 @@ def main() -> None:
         # whenever the GUI exposes the underlying root/window.
         _set_phase("schedule-runtime-healthy")
         try:
-            from hot_update_runtime import mark_hot_runtime_healthy
+            def mark_hot_runtime_healthy():
+                return None
 
             scheduled = False
             for candidate_name in ("root", "window", "app"):
@@ -488,7 +495,11 @@ def main() -> None:
             _write_startup_diagnostic("Não foi possível agendar confirmação do hot runtime.", exc=exc)
 
         _set_phase("app-run")
-        app.run()
+        if "--classic" in sys.argv:
+            app.run()
+        else:
+            from nova_ui import run_nova
+            run_nova(app)
 
         _set_phase("app-run-returned")
         _write_startup_diagnostic(

@@ -2,21 +2,21 @@
   #define MyAppVersion "1.0.0"
 #endif
 
-#define MyAppName "JARVIS Desktop"
-#define MyAppPublisher "JARVIS Desktop"
-#define MyAppExeName "JARVIS.exe"
+#define MyAppName "JARVIS Nova"
+#define MyAppPublisher "JARVIS Nova"
+#define MyAppExeName "JARVIS-Nova.exe"
 
 [Setup]
-AppId={{A7AD4F0A-1E31-4C65-B722-130E42E2D52A}
+AppId={{91EC5B42-30D1-4B59-BFE8-6AC8F04FE913}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName=C:\JARVIS
-DefaultGroupName=JARVIS Desktop
+DefaultDirName=C:\JARVIS2
+DefaultGroupName=JARVIS Nova
 DisableProgramGroupPage=yes
 OutputDir=..\release
-OutputBaseFilename=JARVIS_Setup_{#MyAppVersion}
+OutputBaseFilename=JARVIS_Nova_Setup_{#MyAppVersion}
 SetupIconFile=..\jarvis.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -41,9 +41,9 @@ UsePreviousAppDir=yes
 UsePreviousGroup=yes
 UsePreviousTasks=yes
 VersionInfoVersion={#MyAppVersion}.0
-VersionInfoProductName=JARVIS Desktop
-VersionInfoDescription=Instalador do JARVIS Desktop
-VersionInfoCompany=JARVIS Desktop
+VersionInfoProductName=JARVIS Nova
+VersionInfoDescription=Instalador do JARVIS Nova
+VersionInfoCompany=JARVIS Nova
 VersionInfoProductVersion={#MyAppVersion}.0
 
 [Languages]
@@ -53,20 +53,11 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na Área de Trabalho"; GroupDescription: "Atalhos:"; Flags: unchecked
 Name: "startup"; Description: "Iniciar o JARVIS com o Windows"; GroupDescription: "Inicialização:"; Flags: unchecked
 
-[InstallDelete]
-; Migração de instalações antigas baseadas em Python. Nunca apaga .env nem dados do usuário.
-Type: files; Name: "{app}\*.py"
-Type: files; Name: "{app}\*.pyc"
-Type: files; Name: "{app}\*.bat"
-Type: filesandordirs; Name: "{app}\__pycache__"
-Type: filesandordirs; Name: "{app}\backups"
-Type: filesandordirs; Name: "{app}\_backup_*"
-
 [Files]
 ; O pacote PyInstaller é plano para que os caminhos de dados do JARVIS continuem consistentes.
-Source: "..\dist\JARVIS\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "data\tts_pronunciation.json"
+Source: "..\dist\JARVIS-Nova\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "data\tts_pronunciation.json"
 ; Pronúncias podem ser aprendidas pelo usuário e nunca devem ser sobrescritas por update.
-Source: "..\dist\JARVIS\data\tts_pronunciation.json"; DestDir: "{app}\data"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\JARVIS-Nova\data\tts_pronunciation.json"; DestDir: "{app}\data"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Dirs]
 Name: "{app}\data"; Permissions: users-modify
@@ -74,16 +65,15 @@ Name: "{app}\logs"; Permissions: users-modify
 Name: "{app}\screenshots"; Permissions: users-modify
 
 [Icons]
-Name: "{group}\JARVIS Desktop"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{group}\JARVIS Nova"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{group}\Configurar API Gemini"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--configure-api"; WorkingDir: "{app}"
-Name: "{autodesktop}\JARVIS Desktop"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{userstartup}\JARVIS Desktop"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: startup
+Name: "{autodesktop}\JARVIS Nova"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userstartup}\JARVIS Nova"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
 ; Em instalação manual, a configuração da chave aparece ANTES da primeira abertura.
 ; Atualizações automáticas são silenciosas e preservam a chave existente.
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--configure-api"; WorkingDir: "{app}"; Flags: waituntilterminated skipifsilent; Check: not IsUpdateMode
-Filename: "{app}\{#MyAppExeName}"; Description: "Abrir JARVIS Desktop"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent; Check: not IsUpdateMode
+Filename: "{app}\{#MyAppExeName}"; Description: "Abrir JARVIS Nova"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent; Check: not IsUpdateMode
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait; Check: IsUpdateMode
 
 [Code]
@@ -112,22 +102,12 @@ var
   ResultCode: Integer;
 begin
   { A janela pode ter sido ocultada na bandeja e continuar segurando o mutex.
-    Encerra somente JARVIS.exe antes de substituir os arquivos. }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM JARVIS.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
-procedure ResetHotRuntimePointers;
-begin
-  { O instalador completo é a fonte de verdade. Remove somente os ponteiros
-    efêmeros do Hot Runtime; não toca em chave, conversas ou preferências. }
-  DeleteFile(ExpandConstant('{localappdata}\JARVIS\runtime\active.json'));
-  DeleteFile(ExpandConstant('{localappdata}\JARVIS\runtime\booting.json'));
+    Encerra somente JARVIS-Nova.exe antes de substituir os arquivos. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM JARVIS-Nova.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningJarvis;
-  ResetHotRuntimePointers;
   Result := '';
 end;
 

@@ -38,7 +38,7 @@ def parse_numeric_version(version: str):
 def write_version_resource(version: str):
     v = parse_numeric_version(version)
     dotted = ".".join(str(x) for x in v)
-    content = f'''# UTF-8\nVSVersionInfo(\n  ffi=FixedFileInfo(\n    filevers={v},\n    prodvers={v},\n    mask=0x3f,\n    flags=0x0,\n    OS=0x40004,\n    fileType=0x1,\n    subtype=0x0,\n    date=(0, 0)\n  ),\n  kids=[\n    StringFileInfo([\n      StringTable('040904B0', [\n        StringStruct('CompanyName', 'JARVIS Desktop'),\n        StringStruct('FileDescription', 'JARVIS Desktop AI Assistant'),\n        StringStruct('FileVersion', '{dotted}'),\n        StringStruct('InternalName', 'JARVIS'),\n        StringStruct('LegalCopyright', 'JARVIS Desktop'),\n        StringStruct('OriginalFilename', 'JARVIS.exe'),\n        StringStruct('ProductName', 'JARVIS Desktop'),\n        StringStruct('ProductVersion', '{version}')\n      ])\n    ]),\n    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n  ]\n)\n'''
+    content = f'''# UTF-8\nVSVersionInfo(\n  ffi=FixedFileInfo(\n    filevers={v},\n    prodvers={v},\n    mask=0x3f,\n    flags=0x0,\n    OS=0x40004,\n    fileType=0x1,\n    subtype=0x0,\n    date=(0, 0)\n  ),\n  kids=[\n    StringFileInfo([\n      StringTable('040904B0', [\n        StringStruct('CompanyName', 'JARVIS Desktop'),\n        StringStruct('FileDescription', 'JARVIS Desktop AI Assistant'),\n        StringStruct('FileVersion', '{dotted}'),\n        StringStruct('InternalName', 'JARVIS'),\n        StringStruct('LegalCopyright', 'JARVIS Desktop'),\n        StringStruct('OriginalFilename', 'JARVIS-Nova.exe'),\n        StringStruct('ProductName', 'JARVIS Desktop'),\n        StringStruct('ProductVersion', '{version}')\n      ])\n    ]),\n    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n  ]\n)\n'''
     (ROOT / "build" / "version_info.txt").write_text(content, encoding="utf-8")
 
 
@@ -108,14 +108,14 @@ def main():
     text = replace_assignment(text, "VERSION", version)
     stamp = datetime.now(timezone.utc).strftime("%Y.%m.%d")
     text = replace_assignment(text, "BUILD", f"{stamp}-desktop.{args.run_number}")
-    text = replace_assignment(text, "CHANNEL", "stable")
+    text = replace_assignment(text, "CHANNEL", "preview")
     version_file.write_text(text, encoding="utf-8")
 
     config_path = ROOT / "update_config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config["repository"] = repository
-    config["enabled"] = True
-    config["hot_updates_enabled"] = True
+    config["enabled"] = False
+    config["hot_updates_enabled"] = False
     config["hot_update_asset_prefix"] = str(config.get("hot_update_asset_prefix") or "JARVIS_HotUpdate_")
     config["runtime_api"] = 1
     config["bootstrap_version"] = version

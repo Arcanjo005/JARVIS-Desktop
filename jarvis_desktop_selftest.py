@@ -22,7 +22,7 @@ from jarvis_version import VERSION, BUILD, CHANNEL
 from packaging.version import Version
 check(str(Version(VERSION)) == VERSION, f"VERSION não é semver: {VERSION}")
 check("desktop." in BUILD or "hotbase." in BUILD or "hot." in BUILD, BUILD)
-check(CHANNEL == "stable", CHANNEL)
+check(CHANNEL == "preview", CHANNEL)
 
 # DPAPI abstraction / migration. On non-Windows the module intentionally uses a dev-only fallback.
 old_local = os.environ.get("LOCALAPPDATA")
@@ -112,10 +112,10 @@ check("GitHubReleaseUpdater" in gui_src, "GUI sem updater")
 check("ATUALIZAR {info.version}" in gui_src, "GUI sem botão de versão")
 check("_open_api_settings" in gui_src, "GUI sem botão API")
 check("SHA-256" in gui_src or "sha256" in (root / "github_updater.py").read_text(encoding="utf-8"), "sem validação de hash")
-check("DefaultDirName=C:\\JARVIS" in iss, "instalador não aponta para C:\\JARVIS")
+check("DefaultDirName=C:\\JARVIS2" in iss, "Nova deve instalar em diretório separado")
 check('Name: "{app}\\data"; Permissions: users-modify' in iss, "data não gravável")
 check("GEMINI_API_KEY" not in iss, "instalador embute chave")
-check('Type: files; Name: "{app}\\*.py"' in iss, "migração não remove fontes legados")
+check("[InstallDelete]" not in iss, "Nova não deve apagar fontes da versão anterior")
 check('.env' not in "\n".join(line for line in iss.splitlines() if line.strip().startswith("Type:")), "InstallDelete apaga .env")
 check("windows-latest" in workflow, "workflow não usa Windows")
 check("actions/checkout@v7" in workflow and "actions/setup-python@v7" in workflow, "actions desatualizadas")
@@ -132,7 +132,7 @@ check("--voice-overlay-child" in main_src, "main sem dispatch do overlay empacot
 check("_acquire_main_instance" in main_src and "CreateMutexW" in main_src, "main sem trava de instancia unica")
 check('child_command = [sys.executable, "--voice-overlay-child"]' in overlay_src, "overlay frozen relanca JARVIS incorretamente")
 check('str(Path(__file__).resolve()), "--child"' in overlay_src, "overlay de desenvolvimento perdeu modo python")
-check('Parameters: "--configure-api"' in iss and 'waituntilterminated skipifsilent' in iss, "instalador nao abre configuracao Gemini antes do app")
+check('Parameters: "--configure-api"' in iss and 'postinstall' in iss, "Nova precisa oferecer configuração Gemini opcional e abertura após instalação")
 check(first_run_src.count('window.attributes("-topmost", True)') >= 1, "dialogo Gemini pode ficar escondido atras do instalador")
 
 # Desktop/voice reliability guards introduced by the 1.1.0 stable baseline.
@@ -196,7 +196,9 @@ check("sys.stdout is None" in main_src and "sys.stderr is None" in main_src, "ma
 check("JARVIS_EXPECT_HOT_VERSION" in main_src, "runtime-selftest não prova precedência do código hot")
 check("def _report_value(value):" in main_src, "runtime-selftest ainda grava objetos não serializáveis")
 check("checks[name] = _report_value(value)" in main_src, "runtime-selftest não normaliza resultado dos imports para JSON")
-check("hot-runtime-smoke" in build_src and "JARVIS_EXPECT_HOT_VERSION" in build_src, "build completo não prova Hot Runtime no EXE final")
+check("hot-runtime-smoke" not in build_src and "nova_ui" in main_src and "nova_provider" in main_src and "test_nova*.py" in build_src, "Nova deve validar seus módulos congelados em lugar do overlay hot legado")
+config = json.loads((root / "update_config.json").read_text(encoding="utf-8"))
+check(config.get("enabled") is False and config.get("hot_updates_enabled") is False, "Nova não deve aplicar hot update legado")
 check("jarvis_hot_update_selftest.py" in hot_workflow_src and "jarvis_desktop_selftest.py" in hot_workflow_src, "workflow rápido publica sem regressão do runtime")
 check('"requests>=2.31,<3"' in hot_workflow_src, "workflow rápido não instala requests exigido pelo selftest/updater")
 check("build/requirements-build.txt" in (baseline.get("locked_files") or {}), "baseline hot não protege toolchain do build completo")

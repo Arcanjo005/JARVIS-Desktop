@@ -31,7 +31,7 @@ def main():
     checks.append("Dependency requirement syntax")
     from jarvis_version import VERSION, BUILD, CHANNEL
     check(str(Version(args.version))==VERSION,"Prepared release version matches request")
-    check(CHANNEL=="stable" and "desktop." in BUILD,"Canonical build identity")
+    check(CHANNEL=="preview" and "desktop." in BUILD,"Canonical build identity")
     import gui_reference_release_1312
     import gui_reference_final_1312
     import gui_conversation_shell

@@ -44,7 +44,7 @@ $WorkDir      = Join-Path $Root "build\pyinstaller"
 $HooksDir     = Join-Path $Root "build\pyinstaller_hooks"
 $SpecDir      = Join-Path $Root "build"
 $SpecFile     = Join-Path $SpecDir "JARVIS.spec"
-$ExePath      = Join-Path $DistDir "JARVIS\JARVIS.exe"
+$ExePath      = Join-Path $DistDir "JARVIS-Nova\JARVIS-Nova.exe"
 $ReleaseDir   = Join-Path $Root "release"
 $IssFile      = Join-Path $Root "build\JARVIS.iss"
 
@@ -82,6 +82,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "[JARVIS] Executando gates de regressao antes de empacotar"
+& python -m unittest discover -s tests -p test_nova*.py -v
+if ($LASTEXITCODE -ne 0) { throw "Testes Nova falharam." }
 & python -m compileall -q .
 if ($LASTEXITCODE -ne 0) { throw "compileall falhou com codigo $LASTEXITCODE" }
 foreach ($TestFile in @("jarvis_hot_update_selftest.py", "jarvis_desktop_selftest.py", "jarvis_build16_selftest.py", "jarvis_v8_selftest.py")) {
@@ -89,7 +91,7 @@ foreach ($TestFile in @("jarvis_hot_update_selftest.py", "jarvis_desktop_selftes
     if ($LASTEXITCODE -ne 0) { throw "$TestFile falhou com codigo $LASTEXITCODE" }
 }
 
-Remove-Item -Recurse -Force $WorkDir, (Join-Path $DistDir "JARVIS"), $HooksDir -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $WorkDir, (Join-Path $DistDir "JARVIS-Nova"), $HooksDir -ErrorAction SilentlyContinue
 Remove-Item -Force $SpecFile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $WorkDir, $HooksDir | Out-Null
 
@@ -143,7 +145,7 @@ $PyInstallerArgs = @(
     "--onedir",
     "--windowed",
     "--contents-directory", ".",
-    "--name", "JARVIS",
+    "--name", "JARVIS-Nova",
     "--icon", $IconFile,
     "--version-file", $VersionFile,
     "--distpath", $DistDir,
@@ -181,9 +183,9 @@ if (!(Test-Path -LiteralPath $ExePath)) {
 }
 
 # Confirmacao estrutural antes de gerar o instalador.
-Assert-Exists (Join-Path $DistDir "JARVIS\data") "data empacotado"
-Assert-Exists (Join-Path $DistDir "JARVIS\plugins") "plugins empacotados"
-Assert-Exists (Join-Path $DistDir "JARVIS\update_config.json") "update_config empacotado"
+Assert-Exists (Join-Path $DistDir "JARVIS-Nova\data") "data empacotado"
+Assert-Exists (Join-Path $DistDir "JARVIS-Nova\plugins") "plugins empacotados"
+Assert-Exists (Join-Path $DistDir "JARVIS-Nova\update_config.json") "update_config empacotado"
 
 # Smoke test do EXE FINAL, não do ambiente Python do runner. Isso pega
 # exatamente as regressões que só aparecem depois do PyInstaller: PortAudio,
@@ -206,70 +208,10 @@ if (-not $RuntimeSmoke.ok) {
 }
 Write-Host "[JARVIS] Runtime congelado validado: voz + bandeja + overlay presentes"
 
-# Prova a arquitetura de hot update no EXE FINAL. A partir do PyInstaller 6.22
-# o importador é baseado em sys.path; este gate impede publicar uma base em que
-# os módulos do AppData não consigam sobrepor o PYZ congelado.
-$HotSmokeRoot = Join-Path $WorkDir "hot-runtime-smoke"
-$HotSmokeLocal = Join-Path $HotSmokeRoot "localappdata"
-$HotSmokeZip = Join-Path $HotSmokeRoot "hot-smoke.zip"
-$HotSmokeBuilder = Join-Path $HotSmokeRoot "make_hot_smoke.py"
-$HotSmokeReport = Join-Path $HotSmokeRoot "runtime-selftest-hot.json"
-Remove-Item -Recurse -Force $HotSmokeRoot -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force $HotSmokeRoot, $HotSmokeLocal | Out-Null
-$HotSmokePython = @'
-import hashlib, json, sys, zipfile
-from pathlib import Path
-out = Path(sys.argv[1])
-version = "99.99.99"
-data = (
-    'VERSION = "99.99.99"\n'
-    'BUILD = "ci-hot-import"\n'
-    'CHANNEL = "stable"\n'
-    'PUBLIC_NAME = "JARVIS"\n'
-    'INTERNAL_NAME = "JARVIS"\n'
-).encode("utf-8")
-manifest = {
-    "format": 1, "runtime_api": 1, "version": version,
-    "minimum_bootstrap": "1.1.0",
-    "files": [{"path": "jarvis_version.py", "size": len(data),
-               "sha256": hashlib.sha256(data).hexdigest()}],
-}
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("jarvis_version.py", data)
-    z.writestr("runtime_manifest.json", json.dumps(manifest))
-'@
-Set-Content -LiteralPath $HotSmokeBuilder -Value $HotSmokePython -Encoding utf8
-& python $HotSmokeBuilder $HotSmokeZip
-if ($LASTEXITCODE -ne 0) { throw "Nao consegui criar pacote hot de smoke test." }
-
-$SavedLocalAppData = $env:LOCALAPPDATA
-$SavedHotExpected = $env:JARVIS_EXPECT_HOT_VERSION
-try {
-    $env:LOCALAPPDATA = $HotSmokeLocal
-    & python -c "from hot_update_runtime import install_hot_package; import sys; install_hot_package(sys.argv[1], expected_version='99.99.99')" $HotSmokeZip
-    if ($LASTEXITCODE -ne 0) { throw "Nao consegui preparar hot runtime sintetico para o EXE." }
-    $env:JARVIS_EXPECT_HOT_VERSION = "99.99.99"
-    $HotProcess = Start-Process -FilePath $ExePath -ArgumentList @("--runtime-selftest", $HotSmokeReport) -Wait -PassThru
-    if ($HotProcess.ExitCode -ne 0) {
-        if (Test-Path -LiteralPath $HotSmokeReport) { Write-Host (Get-Content -LiteralPath $HotSmokeReport -Raw) }
-        throw "JARVIS.exe nao conseguiu carregar codigo pelo Hot Runtime (codigo $($HotProcess.ExitCode))."
-    }
-    $HotSmoke = Get-Content -LiteralPath $HotSmokeReport -Raw | ConvertFrom-Json
-    if (-not $HotSmoke.ok -or -not $HotSmoke.checks.hot_runtime_import_precedence) {
-        Write-Host (Get-Content -LiteralPath $HotSmokeReport -Raw)
-        throw "Import precedence do Hot Runtime nao foi comprovada no EXE congelado."
-    }
-    Write-Host "[JARVIS] Hot Runtime validado no EXE: AppData sobrepoe o bundle com seguranca"
-}
-finally {
-    $env:LOCALAPPDATA = $SavedLocalAppData
-    $env:JARVIS_EXPECT_HOT_VERSION = $SavedHotExpected
-}
-
 $RuntimeDirs = @(
-    (Join-Path $DistDir "JARVIS\data"),
-    (Join-Path $DistDir "JARVIS\logs"),
-    (Join-Path $DistDir "JARVIS\screenshots")
+    (Join-Path $DistDir "JARVIS-Nova\data"),
+    (Join-Path $DistDir "JARVIS-Nova\logs"),
+    (Join-Path $DistDir "JARVIS-Nova\screenshots")
 )
 foreach ($RuntimeDir in $RuntimeDirs) {
     New-Item -ItemType Directory -Force $RuntimeDir | Out-Null
@@ -350,11 +292,16 @@ New-Item -ItemType Directory -Force $ReleaseDir | Out-Null
 & $Iscc "/DMyAppVersion=$Version" $IssFile
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou com codigo $LASTEXITCODE" }
 
-$Installer = Join-Path $ReleaseDir "JARVIS_Setup_$Version.exe"
+$Installer = Join-Path $ReleaseDir "JARVIS_Nova_Setup_$Version.exe"
 if (!(Test-Path -LiteralPath $Installer)) { throw "Instalador nao encontrado: $Installer" }
 
 $Hash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash.ToLowerInvariant()
-"$Hash  JARVIS_Setup_$Version.exe" | Set-Content "$Installer.sha256" -Encoding ascii
+"$Hash  JARVIS_Nova_Setup_$Version.exe" | Set-Content "$Installer.sha256" -Encoding ascii
 
 Write-Host "[JARVIS] OK: $Installer"
 Write-Host "[JARVIS] SHA256: $Hash"
+
+# Compatible filename for the existing private Windows build workflow.
+$Candidate = Join-Path $ReleaseDir "JARVIS_Setup_$Version.exe"
+Copy-Item -LiteralPath $Installer -Destination $Candidate -Force
+"$Hash  JARVIS_Setup_$Version.exe" | Set-Content "$Candidate.sha256" -Encoding ascii
