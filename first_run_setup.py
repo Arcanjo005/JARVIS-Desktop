@@ -19,8 +19,9 @@ def test_gemini_api_key(key: str, timeout: float = 8.0):
     if not key_looks_plausible(clean):
         return False, "A chave parece incompleta."
     try:
+        from core import JarvisCore
         response = requests.get(
-            GEMINI_MODELS_URL,
+            f"{GEMINI_MODELS_URL}/{JarvisCore.FAST_MODEL}",
             headers={
                 "x-goog-api-key": clean,
                 "x-goog-api-client": "jarvis-desktop/1.0",
@@ -31,12 +32,19 @@ def test_gemini_api_key(key: str, timeout: float = 8.0):
     except requests.RequestException:
         return False, "Não consegui acessar o Gemini. Verifique sua internet."
     if response.status_code == 200:
-        return True, "Chave validada com sucesso."
+        try:
+            methods = response.json().get("supportedGenerationMethods", [])
+        except (ValueError, AttributeError):
+            return False, "A resposta recebida não é do formato esperado. Verifique a rede."
+        if methods and "generateContent" not in methods:
+            return False, "O modelo disponível não oferece o recurso de chat necessário."
+        return True, "Modelo acessível. Salve a chave e envie uma mensagem para testar o chat."
+    if response.status_code == 404:
+        return False, "O modelo usado pelo JARVIS não está disponível para esta chave."
     if response.status_code in (400, 401, 403):
         return False, "O Gemini recusou essa chave. Confira a chave no Google AI Studio."
     if response.status_code == 429:
-        # Authentication succeeded far enough to reach quota/rate limiting.
-        return True, "Chave reconhecida; a conta está com limite temporário de uso."
+        return False, "Limite de uso atingido. Tente novamente mais tarde."
     return False, f"O Gemini respondeu com código {response.status_code}. Tente novamente."
 
 
@@ -47,7 +55,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
     window.title("JARVIS Desktop - Configurar Gemini")
     window.geometry("590x430")
     window.resizable(False, False)
-    window.configure(fg_color="#17181C")
+    window.configure(fg_color="#05111d")
     try:
         window.iconbitmap("jarvis.ico")
     except Exception:
@@ -72,7 +80,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
         except Exception:
             pass
 
-    shell = ctk.CTkFrame(window, fg_color="#17181C", corner_radius=0)
+    shell = ctk.CTkFrame(window, fg_color="#05111d", corner_radius=0)
     shell.pack(fill="both", expand=True, padx=30, pady=26)
 
     ctk.CTkLabel(
@@ -85,7 +93,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
         shell,
         text="Conecte sua própria chave do Google Gemini",
         font=ctk.CTkFont(size=14),
-        text_color="#A9AFBC",
+        text_color="#a0bbc9",
     ).pack(anchor="w", pady=(3, 20))
 
     info = (
@@ -102,8 +110,8 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
         height=44,
         show="•",
         placeholder_text="Cole aqui sua API key do Gemini",
-        fg_color="#22242A",
-        border_color="#3C414B",
+        fg_color="#0b2134",
+        border_color="#295579",
         text_color="#F5F6F8",
     )
     entry.pack(fill="x")
@@ -112,8 +120,8 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
         entry.insert(0, existing)
 
     status = ctk.CTkLabel(
-        shell, text="", anchor="w", justify="left",
-        font=ctk.CTkFont(size=11), text_color="#A9AFBC",
+        shell, text="", anchor="w", justify="left", wraplength=510,
+        font=ctk.CTkFont(size=11), text_color="#a0bbc9",
     )
     status.pack(fill="x", pady=(10, 6))
 
@@ -122,7 +130,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
 
     test_button = ctk.CTkButton(
         buttons, text="Testar chave", width=120, height=38,
-        fg_color="#30343D", hover_color="#3C424E",
+        fg_color="#123452", hover_color="#19496f",
     )
     test_button.pack(side="left")
 
@@ -135,7 +143,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
 
     save_button = ctk.CTkButton(
         buttons, text="Salvar e continuar", width=150, height=38,
-        fg_color="#5F91FF", hover_color="#78A3FF", text_color="#10131A",
+        fg_color="#4ec0ff", hover_color="#79cfff", text_color="#10131A",
     )
     save_button.pack(side="right")
 
@@ -164,6 +172,7 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
                 pass
             return
         set_busy(False)
+        entry.configure(state="normal")
         status.configure(text=message, text_color="#69E3B1" if ok else "#FF8B8B")
 
     def do_test():
@@ -172,7 +181,8 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
             status.configure(text="A chave parece incompleta.", text_color="#FF8B8B")
             return
         set_busy(True)
-        status.configure(text="Testando conexão com o Gemini...", text_color="#A9AFBC")
+        entry.configure(state="disabled")
+        status.configure(text="Testando conexão com o Gemini...", text_color="#a0bbc9")
         threading.Thread(
             target=lambda: test_results.put(test_gemini_api_key(key)),
             name="JARVIS-GEMINI-KEY-TEST",
@@ -181,6 +191,8 @@ def show_api_key_dialog(parent=None, first_run: bool = False) -> bool:
         window.after(100, poll_test_results)
 
     def do_save():
+        if save_button.cget("state") == "disabled":
+            return
         key = entry.get().strip()
         try:
             save_gemini_api_key(key)

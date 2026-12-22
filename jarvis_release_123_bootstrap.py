@@ -111,6 +111,8 @@ def _patch_router() -> None:
             return original(text)
 
         # Conversa curta deve ser instantânea e local, não depender do Gemini.
+        if re.fullmatch(r"(?:bom dia|boa tarde|boa noite)(?: jarvis)?", key):
+            return route_cls("conversation", [], intent="CONVERSATION")
         if key in {"eai", "eae", "eaee", "e ai", "oi jarvis", "fala jarvis"}:
             return local("v8:social_chat", "SOCIAL_CHAT")
 
@@ -277,6 +279,10 @@ def _patch_core() -> None:
         return
     cls = getattr(mod, "JarvisCore", None)
     if cls is None:
+        return
+
+    if getattr(cls, "MANAGES_STREAM_RETRIES", False):
+        _PATCHED.add("core")
         return
 
     # Typed questions in the field occasionally hit a stuck Gemini stream. The
@@ -1729,44 +1735,29 @@ def _patch_gui_nonblocking() -> None:
             def worker():
                 items = []
                 try:
-                    items = list(self.memory_store.due_reminders() or [])
-                    for item in items:
-                        try:
-                            self.memory_store.mark_reminder_done(item["id"])
-                        except Exception:
-                            pass
+                    items = list(self.memory_store.due_reminders() or [])[:20]
                 except Exception as exc:
                     _safe_log(self, "warning", f"Lembretes em background: {exc}", "MEMORY")
-                finally:
-                    self._v123_reminder_running = False
 
-                for item in items[:20]:
+                def deliver():
                     try:
-                        self._post_ui_call(
-                            self.add_message,
-                            getattr(mod, "PUBLIC_NAME", "JARVIS"),
-                            f"LEMBRETE: {item.get('task', '')}",
-                            is_jarvis=True,
-                            speak=bool(getattr(self, "voice_enabled", False)),
-                        )
-                    except TypeError:
-                        # _post_ui_call only carries positional args on older builds.
-                        try:
-                            self._post_ui_event(
-                                "ui_call",
-                                lambda it=item: self.add_message(
+                        for item in items:
+                            try:
+                                self.add_message(
                                     getattr(mod, "PUBLIC_NAME", "JARVIS"),
-                                    f"LEMBRETE: {it.get('task', '')}",
+                                    f"LEMBRETE: {item.get('task', '')}",
                                     is_jarvis=True,
                                     speak=bool(getattr(self, "voice_enabled", False)),
-                                ),
-                            )
-                        except Exception:
-                            pass
-                try:
-                    self._post_ui_event("ui_call", lambda: schedule_next(10000))
-                except Exception:
-                    pass
+                                )
+                                # Only acknowledge reminders actually delivered.
+                                self.memory_store.mark_reminder_done(item["id"])
+                            except Exception as exc:
+                                _safe_log(self, "warning", f"Entrega de lembrete: {exc}", "MEMORY")
+                    finally:
+                        self._v123_reminder_running = False
+                        schedule_next(1000 if len(items) == 20 else 10000)
+
+                self._post_ui_call(deliver)
 
             _v123_start_worker(self, "JARVIS-REMINDER-CHECK", worker)
 

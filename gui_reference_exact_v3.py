@@ -48,9 +48,9 @@ class MessageText(ctk.CTkTextbox):
             self._request_measure()
 
     def _request_measure(self):
-        if self._measure_job is not None:
-            self.after_cancel(self._measure_job)
-        self._measure_job = self.after(80, self._measure)
+        # Throttle rather than debounce. A sustained stream must grow in place.
+        if self._measure_job is None:
+            self._measure_job = self.after(65, self._measure)
 
     def _measure(self):
         self._measure_job = None
@@ -188,12 +188,21 @@ class JarvisGUI(BaseJarvisGUI):
         self._build_agent_hud(hud_host)
         chat_panel = ctk.CTkFrame(self._center, corner_radius=16, fg_color="#06131f",
                                  border_width=1, border_color=self.UI_BORDER)
+        # CTkScrollableFrame.master is its *internal* canvas. Re-gridding
+        # that canvas collapses the viewport even when winfo_viewable is true.
+        self._reference_chat_panel = chat_panel
         chat_panel.grid(row=3, column=0, sticky="nsew", pady=4)
         self.chat_scroll = ctk.CTkScrollableFrame(chat_panel, width=1, height=1, fg_color="#06131f",
                                                 corner_radius=12, scrollbar_button_color="#20445a")
         self.chat_scroll.pack(fill="both", expand=True, padx=4, pady=4)
         self.chat_display = None
         self._install_chat_mousewheel()
+        # When the viewport shrinks or wrapped messages change height, keep
+        # the newest reply visible. Scrolling up deliberately disables follow.
+        canvas = self.chat_scroll._parent_canvas
+        canvas.bind("<Configure>", self._on_chat_geometry, add="+")
+        self.chat_scroll.bind("<Configure>", self._on_chat_geometry, add="+")
+        self.chat_scroll._scrollbar.configure(command=self._on_chat_scrollbar)
         self._states = ctk.CTkFrame(self._center, fg_color="transparent")
         self._states.grid(row=4, column=0, sticky="ew")
         self._state_labels = {}
@@ -279,6 +288,16 @@ class JarvisGUI(BaseJarvisGUI):
         self.send_button = self._button(self.input_shell, "Enviar", self.send_message, 62)
         self.send_button.configure(fg_color="#159bce", hover_color="#39bcec")
         self.send_button.grid(row=0, column=3, padx=(3, 7), pady=7)
+
+    def _on_chat_geometry(self, event=None):
+        if self._chat_auto_scroll and not self._ui_disposed:
+            self._schedule_chat_scroll(delay=100)
+
+    def _on_chat_scrollbar(self, *args):
+        canvas = self.chat_scroll._parent_canvas
+        canvas.yview(*args)
+        self._chat_auto_scroll = canvas.yview()[1] >= 0.992
+        self._chat_manual_scroll_until = 0.0 if self._chat_auto_scroll else time.monotonic() + 0.85
 
     def _on_root_size(self, event):
         if event.widget is self.root and not self._ui_disposed:

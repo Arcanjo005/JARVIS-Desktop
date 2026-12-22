@@ -217,6 +217,19 @@ def _run_runtime_selftest(base: Path) -> None:
         probe("hot_runtime_activation", activate_hot_for_probe)
         probe("hot_runtime_import_precedence", prove_hot_import_precedence)
 
+    # Catch missing dynamically loaded modules in the frozen executable,
+    # without requesting a microphone, a credential or a network connection.
+    for module_name in ("gui_reference_release_1312", "media_context", "advanced_windows",
+                        "workflow_engine", "audio_device_manager", "operational_context",
+                        "experience_engine", "performance_tracer", "observer_engine"):
+        probe(module_name, lambda name=module_name: __import__(name))
+
+    def check_chat_config():
+        import core
+        chat = object.__new__(core.JarvisCore)
+        return chat._generation_config("Teste local").max_output_tokens
+
+    probe("gemini_config", check_chat_config)
     model = base / "data" / "voice_models" / "vosk-model-small-pt-0.3"
     required_model_files = [
         model / "final.mdl",
@@ -424,7 +437,7 @@ def main() -> None:
         _set_phase("import-core")
         from core import JarvisCore
         _set_phase("import-gui")
-        from gui import JarvisGUI
+        from gui_reference_release_1312 import JarvisGUI
         _set_phase("import-logger")
         from logger import JarvisLogger
     except Exception as exc:

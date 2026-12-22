@@ -113,32 +113,21 @@ class JarvisGUI(ConversationJarvisGUI):
         except Exception:
             pass
 
-        # Keep the transcript widget alive.  It may be collapsed only by
-        # _set_reference_chat_visible and is always restored for real chat.
-        try:
-            self._reference_chat_panel = self.chat_scroll.master
-            self._reference_chat_panel.configure(
-                fg_color="#030c14",
-                border_width=1,
-                border_color="#132c3e",
-                corner_radius=13,
-            )
-            self.chat_scroll.configure(
-                fg_color="#030c14",
-                corner_radius=11,
-                scrollbar_button_color="#173a50",
-            )
-        except Exception:
-            self._reference_chat_panel = None
+        self._reference_chat_panel.configure(
+            fg_color="#030c14", border_width=1, border_color="#183549", corner_radius=15
+        )
+        self.chat_scroll.configure(
+            fg_color="#030c14", corner_radius=11, scrollbar_button_color="#26506a"
+        )
 
         try:
             self._hero.configure(bg="#01070d", highlightthickness=0)
             self._caption.configure(
                 fg_color="transparent",
-                text_color="#ffe35b",
+                text_color="#b6d9ed",
                 corner_radius=0,
-                height=42,
-                font=ctk.CTkFont(family="Segoe UI", size=19, weight="normal"),
+                height=32,
+                font=ctk.CTkFont(family="Segoe UI", size=16, weight="normal"),
             )
         except Exception:
             pass
@@ -165,19 +154,19 @@ class JarvisGUI(ConversationJarvisGUI):
             )
             self.send_button.configure(
                 text="➤", width=50, height=50, corner_radius=25,
-                fg_color="#0a1e34", hover_color="#123d63",
-                border_color="#52708a", font=ctk.CTkFont(size=20),
+                fg_color="#1167ae", hover_color="#1684cf",
+                border_color="#208edc", font=ctk.CTkFont(size=20),
             )
             self._reference_settings_button = self._button(
                 self.input_shell,
-                "☷",
-                lambda: self._show_quick_actions_menu(self._reference_settings_button),
+                "API",
+                self._open_api_settings,
                 50,
             )
             self._reference_settings_button.configure(
                 width=50, height=50, corner_radius=25,
                 fg_color="#102238", hover_color="#173a5c",
-                border_color="#173b56", font=ctk.CTkFont(size=21),
+                border_color="#234863", font=ctk.CTkFont(size=12, weight="bold"),
             )
             self._reference_settings_button.grid(row=0, column=4, padx=(3, 8), pady=7)
         except Exception:
@@ -352,6 +341,8 @@ class JarvisGUI(ConversationJarvisGUI):
 
     def _switch_conversation(self, conversation_id: int):
         result = super()._switch_conversation(conversation_id)
+        if self._drawer_open and self.active_conversation_id == conversation_id:
+            self._toggle_history()
         try:
             self.root.after_idle(lambda: self._set_reference_chat_visible(True))
         except Exception:
@@ -360,6 +351,8 @@ class JarvisGUI(ConversationJarvisGUI):
 
     def _new_conversation(self):
         result = super()._new_conversation()
+        if self._drawer_open and not self.is_processing:
+            self._toggle_history()
         try:
             self.root.after(40, lambda: self._set_reference_chat_visible(False))
         except Exception:
@@ -378,7 +371,7 @@ class JarvisGUI(ConversationJarvisGUI):
             self._wide_layout = wide
             self._drawer_open = False
             self._place_history()
-        self._layout_reference_switches(logical_w)
+        self._layout_reference_switches(logical_w - (308 if wide and not self._history_collapsed else 24))
 
         for widget in (getattr(self, "_states", None), getattr(self, "_wave", None), getattr(self, "_hint", None)):
             if widget is not None:
@@ -387,27 +380,20 @@ class JarvisGUI(ConversationJarvisGUI):
                 except Exception:
                     pass
 
-        if logical_h < 520:
-            try:
-                self._hero.grid_remove()
-            except Exception:
-                pass
+        compact = logical_h < 550
+        self._center.grid_rowconfigure(3, weight=1, minsize=0)
+        if compact:
+            self._hero.grid_remove()
             self._center.grid_rowconfigure(0, weight=0, minsize=0)
         else:
-            try:
-                self._hero.grid()
-            except Exception:
-                pass
-            if self._reference_chat_visible:
-                hero_logical = max(205.0, min(430.0, (logical_h - 300.0) * 0.48))
-                self._center.grid_rowconfigure(3, weight=1, minsize=round(120 * scale))
-            else:
-                hero_logical = max(340.0, min(760.0, logical_h - 175.0))
-                self._center.grid_rowconfigure(3, weight=0, minsize=0)
-            hero_px = max(1, round(hero_logical * scale))
+            self._hero.grid()
+            height = min(290, max(115, (logical_h - 330) * .41))
+            hero_px = round(height * scale)
             self._hero.configure(height=hero_px)
             self._center.grid_rowconfigure(0, weight=0, minsize=hero_px)
-
+        self._compact_header = compact
+        # Reserve space for the update control if the scene has been hidden.
+        self._chat_header.pack_configure(padx=(14, 65 if compact else 14))
         width = max(180, self._center.winfo_width() / scale - 44)
         try:
             self._caption.configure(wraplength=width)
@@ -418,6 +404,13 @@ class JarvisGUI(ConversationJarvisGUI):
         self._resize_composer()
         self._position_reference_update()
         self._place_reference_orb()
+
+    def _refresh_caption(self):
+        if getattr(self, "_compact_header", False) or not self._captions_enabled:
+            self._caption.grid_remove()
+            return
+        self._caption.grid()
+        super()._refresh_caption()
 
     def _position_reference_update(self):
         try:
